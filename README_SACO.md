@@ -38,7 +38,35 @@ SACO treats the state as a causal factor and intervenes on it at Stage 2:
    description *even when the stated motion state is wrong*, i.e. it removes the
    state direction from the retrieval descriptor.
 
-## Asymmetric decoupling (optional, `MODEL.ASYMMETRIC_DECOUPLING`)
+## Conditional global counterfactual (latent-space de-biasing)
+
+The visual branch is left completely untouched: no patch-level probing, no
+local pooling and no geometric subtraction. Instead the prompt carries two
+fixed condition blocks (motion state and domain), producing three text anchors
+per identity:
+
+| mode | prompt suffix |
+|---|---|
+| `real` | native state + source domain |
+| `cf_state` | opposite state + source domain |
+| `cf_domain` | native state + generic surveillance domain |
+
+Stage 2 aligns the same **global CLS feature** with all three frozen anchor
+sets:
+
+```
+L = L_id + L_tri + L_i2t(real) + λ_s·L_i2t(cf_state) + λ_d·L_i2t(cf_domain)
+```
+
+Because every comparison uses the full global feature, the matching signal is
+strong and the structural prior used to localise people is preserved. The
+retrieval descriptor is never modified at inference.
+
+Config: `configs/person/vit_clipreid_causal_market_cfdomain.yml`
+(`MODEL.CF_DOMAIN`, `DOMAIN_REAL_TEXT`, `DOMAIN_CF_TEXT`,
+`I2T_CF_DOMAIN_LOSS_WEIGHT`).
+
+## Asymmetric decoupling (ablation)
 
 A single **fixed** CLIP text probe describes the domain
 (`surveillance camera environment, background`). Patch tokens attend to it in

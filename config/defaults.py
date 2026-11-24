@@ -58,6 +58,21 @@ _C.MODEL.STATE_WALK_TEXT = 'walking on foot'
 _C.MODEL.STATE_RIDE_TEXT = 'riding a bicycle'
 
 # -----------------------------------------------------------------------------
+# Conditional global counterfactual (latent-space de-biasing, no visual surgery)
+# -----------------------------------------------------------------------------
+# A second, DOMAIN condition block is appended to the prompt so that three text
+# anchors exist per identity:
+#   real      : ID + native state + source domain
+#   cf_state  : ID + opposite state + source domain
+#   cf_domain : ID + native state + generic surveillance domain
+# The global CLS feature is aligned with all three; no patch-level probing,
+# pooling or geometric removal is involved.
+_C.MODEL.CF_DOMAIN = False
+_C.MODEL.DOMAIN_REAL_TEXT = 'in a market environment'
+_C.MODEL.DOMAIN_CF_TEXT = 'in a surveillance environment'
+_C.MODEL.I2T_CF_DOMAIN_LOSS_WEIGHT = 1.0
+
+# -----------------------------------------------------------------------------
 # Asymmetric decoupling (identity vs. domain)
 # -----------------------------------------------------------------------------
 # Only the *domain* direction is addressed and softly orthogonalised.  The

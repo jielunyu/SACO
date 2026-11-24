@@ -120,38 +120,41 @@ class build_transformer(nn.Module):
         # anchors stationary while the image encoder adapts.
         self.register_buffer("text_features_real", torch.zeros(num_classes, self.in_planes_proj))
         self.register_buffer("text_features_cf", torch.zeros(num_classes, self.in_planes_proj))
+        self.register_buffer("text_features_cf_domain", torch.zeros(num_classes, self.in_planes_proj))
         self._text_features_ready = False
 
-    def encode_text(self, label, is_counterfactual=False):
-        """Text features for ``label`` with the native (or opposite) state."""
-        prompts = self.prompt_learner(label, is_counterfactual=is_counterfactual)
+    def encode_text(self, label, is_counterfactual=False, mode=None):
+        """Text features for ``label`` under one of the three text conditions."""
+        prompts = self.prompt_learner(label, is_counterfactual=is_counterfactual, mode=mode)
         return self.text_encoder(prompts, self.prompt_learner.tokenized_prompts)
 
     @torch.no_grad()
     def cache_text_features(self, chunk_size=256):
         """Pre-compute the class-wise text anchors for Stage-2 training.
 
-        Two sets are cached: ``text_features_real`` uses the native motion
-        state of the source domain, ``text_features_cf`` the opposite
-        (counterfactual) state.  When the causal state block is disabled the
-        two sets are identical and only the standard CLIP-ReID I2T loss is used.
+        ``text_features_real``    : native state + source domain
+        ``text_features_cf``      : opposite state + source domain
+        ``text_features_cf_domain``: native state + generic surveillance domain
+        (only built when ``MODEL.CF_DOMAIN`` is enabled; otherwise it is a copy
+        of the real anchors).  All anchors are frozen during Stage 2.
         """
         device = self.classifier.weight.device
         labels = torch.arange(self.num_classes, device=device)
         was_training = self.training
         self.eval()
-        with torch.cuda.amp.autocast(enabled=True):
-            feats_real = torch.cat(
-                [self.encode_text(labels[i:i + chunk_size], is_counterfactual=False)
+
+        def encode_all(mode):
+            return torch.cat(
+                [self.encode_text(labels[i:i + chunk_size], mode=mode)
                  for i in range(0, self.num_classes, chunk_size)], dim=0)
-            if self.prompt_learner.use_state:
-                feats_cf = torch.cat(
-                    [self.encode_text(labels[i:i + chunk_size], is_counterfactual=True)
-                     for i in range(0, self.num_classes, chunk_size)], dim=0)
-            else:
-                feats_cf = feats_real
+
+        with torch.cuda.amp.autocast(enabled=True):
+            feats_real = encode_all('real')
+            feats_cf = encode_all('cf_state') if self.prompt_learner.use_state else feats_real
+            feats_cf_domain = encode_all('cf_domain') if self.prompt_learner.use_cf_domain else feats_real
         self.text_features_real = feats_real
         self.text_features_cf = feats_cf
+        self.text_features_cf_domain = feats_cf_domain
         self._text_features_ready = True
         if was_training:
             self.train()
@@ -193,9 +196,9 @@ class build_transformer(nn.Module):
         return (v32 - coef * d32).to(v.dtype)
 
     def forward(self, x = None, label=None, get_image = False, get_text = False, cam_label= None, view_label=None,
-                is_counterfactual=False):
+                is_counterfactual=False, mode=None):
         if get_text == True:
-            return self.encode_text(label, is_counterfactual=is_counterfactual)
+            return self.encode_text(label, is_counterfactual=is_counterfactual, mode=mode)
 
         if get_image == True:
             image_features_last, image_features, image_features_proj = self.image_encoder(x) 
@@ -236,7 +239,10 @@ class build_transformer(nn.Module):
             cls_score_proj = self.classifier_proj(feat_proj)
 
             # Frozen text anchors -> image-to-text logits.  ``logits_cf`` is the
-            # counterfactual branch (same image, opposite motion state).
+            # counterfactual-state branch (same image, opposite motion state);
+            # ``logits_cf_domain`` is the counterfactual-domain branch (native
+            # state, generic surveillance environment).  Both act on the same
+            # global CLS feature -- no visual surgery is involved.
             tf_real = self.text_features_real.to(img_feature_proj.dtype)
             logits_real = img_feature_proj @ tf_real.t()
             if self.prompt_learner.use_state:
@@ -244,6 +250,11 @@ class build_transformer(nn.Module):
                 logits_cf = img_feature_proj @ tf_cf.t()
             else:
                 logits_cf = None
+            if self.prompt_learner.use_cf_domain:
+                tf_cfd = self.text_features_cf_domain.to(img_feature_proj.dtype)
+                logits_cf_domain = img_feature_proj @ tf_cfd.t()
+            else:
+                logits_cf_domain = None
 
             # Asymmetric decoupling: (identity, domain) components used by the
             # domain orthogonal loss.  Only the ViT token layout is supported.
@@ -251,7 +262,7 @@ class build_transformer(nn.Module):
             if self.use_asym and self.model_name == 'ViT-B-16':
                 orth = self._domain_addressing(image_features, image_features_proj)
 
-            return [cls_score, cls_score_proj], [img_feature_last, img_feature, img_feature_proj], img_feature_proj, logits_real, logits_cf, orth
+            return [cls_score, cls_score_proj], [img_feature_last, img_feature, img_feature_proj], img_feature_proj, logits_real, logits_cf, logits_cf_domain, orth
 
         else:
             if self.use_asym and self.eval_purify and self.model_name == 'ViT-B-16':
@@ -397,6 +408,38 @@ class PromptLearner(nn.Module):
         self.register_buffer("state_ride", state_embs['ride'])
 
         # ------------------------------------------------------------------
+        # Conditional global counterfactual: a second, fixed DOMAIN condition
+        # block.  Both domain texts must tokenize to the same length so the
+        # three text variants share one prompt layout.
+        # ------------------------------------------------------------------
+        self.use_cf_domain = bool(cfg is not None and getattr(cfg.MODEL, 'CF_DOMAIN', False))
+        if self.use_cf_domain and not use_state:
+            raise ValueError("MODEL.CF_DOMAIN requires MODEL.CAUSAL_STATE")
+        if cfg is not None:
+            domain_real_text = cfg.MODEL.DOMAIN_REAL_TEXT
+            domain_cf_text = cfg.MODEL.DOMAIN_CF_TEXT
+        else:
+            domain_real_text = 'in a market environment'
+            domain_cf_text = 'in a surveillance environment'
+
+        domain_embs = {}
+        for key, text in (('real', domain_real_text), ('cf', domain_cf_text)):
+            ids = clip.tokenize(text).cuda()
+            eot = int(ids.argmax(dim=-1)[0].item())
+            with torch.no_grad():
+                emb = token_embedding(ids).type(dtype)
+            domain_embs[key] = emb[0, 1:eot, :].unsqueeze(0).contiguous()
+        if domain_embs['real'].shape[1] != domain_embs['cf'].shape[1]:
+            raise ValueError(
+                "DOMAIN_REAL_TEXT ({!r}) and DOMAIN_CF_TEXT ({!r}) must tokenize to the "
+                "same number of CLIP tokens, got {} and {}.".format(
+                    domain_real_text, domain_cf_text,
+                    domain_embs['real'].shape[1], domain_embs['cf'].shape[1]))
+        self.n_domain = domain_embs['real'].shape[1]
+        self.register_buffer("domain_real_tokens", domain_embs['real'])
+        self.register_buffer("domain_cf_tokens", domain_embs['cf'])
+
+        # ------------------------------------------------------------------
         # Asymmetric decoupling: a single fixed *domain* probe.  There is no
         # state probe -- the motion state is handled by the counterfactual text
         # alignment only.
@@ -417,24 +460,24 @@ class PromptLearner(nn.Module):
 
         if use_state:
             # Prompt layout:
-            #   [SOS] "A photo of a" | ID ctx (4) | "person" | STATE (n) | "." [EOS] pad ...
-            # i.e. "A photo of a <id-context> person walking on foot." for the
-            # native state, and "... person riding a bicycle." counterfactually.
-            # The state block replaces what was pure padding, so the context
+            #   [SOS] "A photo of a" | ID ctx | "person" | STATE (n) | DOMAIN (m) | "." [EOS] pad
+            # e.g. "A photo of a <id> person walking on foot in a market environment."
+            # The fixed blocks replace what was pure padding, so the context
             # length (77) and the EOS position stay fixed.
             head_start = n_ctx + 1 + n_cls_ctx          # 9  -> "person"
             tail_start = head_start + 1                 # 10 -> "."
-            tail_len = self.context_length - (n_ctx + 1 + n_cls_ctx + 1 + self.n_state)
+            n_blocks = self.n_state + (self.n_domain if self.use_cf_domain else 0)
+            tail_len = self.context_length - (n_ctx + 1 + n_cls_ctx + 1 + n_blocks)
             self.register_buffer("token_suffix_head", embedding[:, head_start:head_start + 1, :])
             self.register_buffer("token_suffix_tail", embedding[:, tail_start:tail_start + tail_len, :])
 
-            # token ids with the state block inserted right before [EOS]; the
+            # token ids with the fixed blocks inserted right before [EOS]; the
             # dummy ids are never embedded (only argmax -> EOS position is used)
-            dummy = tokenized_prompts.new_full((1, self.n_state), 1)
+            dummy = tokenized_prompts.new_full((1, n_blocks), 1)
             self.tokenized_prompts = torch.cat(
                 [tokenized_prompts[:, :tail_start], dummy,
                  tokenized_prompts[:, tail_start:tail_start + tail_len]], dim=1)
-            self.eot_idx = tail_start + self.n_state + 1  # tail[0] is "."
+            self.eot_idx = tail_start + n_blocks + 1  # tail[0] is "."
         else:
             self.eot_idx = int(tokenized_prompts.argmax(dim=-1)[0].item())
 
@@ -446,7 +489,19 @@ class PromptLearner(nn.Module):
             raise RuntimeError("PromptLearner was built without probes")
         return self.domain_probe
 
-    def forward(self, label, is_counterfactual=False):
+    def forward(self, label, is_counterfactual=False, mode=None):
+        """Build prompts for one of three text conditions.
+
+        ``mode`` is one of ``'real'``, ``'cf_state'`` (opposite motion state,
+        same domain) or ``'cf_domain'`` (native state, generic surveillance
+        domain).  ``is_counterfactual`` is kept as a backwards-compatible alias
+        for ``mode='cf_state'``.
+        """
+        if mode is None:
+            mode = 'cf_state' if is_counterfactual else 'real'
+        if mode not in ('real', 'cf_state', 'cf_domain'):
+            raise ValueError("Unknown prompt mode {!r}".format(mode))
+
         cls_ctx = self.cls_ctx[label]
         b = label.shape[0]
         prefix = self.token_prefix.expand(b, -1, -1)
@@ -455,26 +510,29 @@ class PromptLearner(nn.Module):
             suffix = self.token_suffix.expand(b, -1, -1)
             return torch.cat([prefix, cls_ctx, suffix], dim=1)
 
-        # real state = native state of the source domain; counterfactual = the
-        # opposite state (Market/walking images -> "riding a bicycle" text).
-        if is_counterfactual:
-            state = self.state_ride if self.native_state == 'walk' else self.state_walk
-        else:
-            state = self.state_walk if self.native_state == 'walk' else self.state_ride
-        state = state.expand(b, -1, -1)
+        native_walk = self.native_state == 'walk'
+        if mode == 'real':
+            state = self.state_walk if native_walk else self.state_ride
+            domain = self.domain_real_tokens
+        elif mode == 'cf_state':
+            state = self.state_ride if native_walk else self.state_walk
+            domain = self.domain_real_tokens
+        else:  # cf_domain
+            state = self.state_walk if native_walk else self.state_ride
+            domain = self.domain_cf_tokens
+
         head = self.token_suffix_head.expand(b, -1, -1)
         tail = self.token_suffix_tail.expand(b, -1, -1)
 
-        prompts = torch.cat(
-            [
-                prefix,      # [SOS] + "A photo of a"        (5, dim)
-                cls_ctx,     # learnable identity context    (4, dim)
-                head,        # "person" "."                  (2, dim)
-                state,       # fixed motion-state words      (n, dim)
-                tail,        # [EOS] + padding               (77-11-n, dim)
-            ],
-            dim=1,
-        )
+        parts = [
+            prefix,                     # [SOS] + "A photo of a"
+            cls_ctx,                    # learnable identity context
+            head,                       # "person"
+            state.expand(b, -1, -1),    # fixed motion-state words
+        ]
+        if self.use_cf_domain:
+            parts.append(domain.expand(b, -1, -1))   # fixed domain-condition words
+        parts.append(tail)              # "." + [EOS] + padding
 
-        return prompts 
+        return torch.cat(parts, dim=1) 
 

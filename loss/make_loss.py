@@ -47,11 +47,13 @@ def make_loss(cfg, num_classes):    # modified by gu
             return F.cross_entropy(score, target)
 
     elif cfg.DATALOADER.SAMPLER == 'softmax_triplet':
-        def loss_func(score, feat, target, target_cam, i2tscore = None, i2tscore_cf = None, orth = None):
+        def loss_func(score, feat, target, target_cam, i2tscore = None, i2tscore_cf = None,
+                      i2tscore_cfd = None, orth = None):
             # ``i2tscore``     : image-text logits with the native state text
             # ``i2tscore_cf``  : image-text logits with the opposite (counterfactual)
             #                    state text; used by the causal intervention
-            # ``orth``         : (v_id, v_domain, v_state) triple-addressing parts
+            # ``i2tscore_cfd`` : image-text logits with the counterfactual DOMAIN text
+            # ``orth``         : optional (identity, domain) parts (ablation variant)
             if cfg.MODEL.METRIC_LOSS_TYPE == 'triplet':
                 if cfg.MODEL.IF_LABELSMOOTH == 'on':
                     if isinstance(score, list):
@@ -78,6 +80,11 @@ def make_loss(cfg, num_classes):    # modified by gu
                         I2T_CF_LOSS = xent(i2tscore_cf, target)
                         loss = cfg.MODEL.I2T_CF_LOSS_WEIGHT * I2T_CF_LOSS + loss
 
+                    I2T_CFD_LOSS = None
+                    if i2tscore_cfd is not None:
+                        I2T_CFD_LOSS = xent(i2tscore_cfd, target)
+                        loss = cfg.MODEL.I2T_CF_DOMAIN_LOSS_WEIGHT * I2T_CFD_LOSS + loss
+
                     ORTH_LOSS = None
                     if orth is not None:
                         ORTH_LOSS = _domain_orth_loss(orth)
@@ -88,6 +95,7 @@ def make_loss(cfg, num_classes):    # modified by gu
                         'triplet': float(TRI_LOSS.detach()),
                         'i2t': None if I2TLOSS is None else float(I2TLOSS.detach()),
                         'i2t_cf': None if I2T_CF_LOSS is None else float(I2T_CF_LOSS.detach()),
+                        'i2t_cf_domain': None if I2T_CFD_LOSS is None else float(I2T_CFD_LOSS.detach()),
                         'orth': None if ORTH_LOSS is None else float(ORTH_LOSS.detach()),
                         'orth_domain': None if ORTH_LOSS is None else float(ORTH_LOSS.detach()),
                     }
@@ -118,6 +126,11 @@ def make_loss(cfg, num_classes):    # modified by gu
                         I2T_CF_LOSS = F.cross_entropy(i2tscore_cf, target)
                         loss = cfg.MODEL.I2T_CF_LOSS_WEIGHT * I2T_CF_LOSS + loss
 
+                    I2T_CFD_LOSS = None
+                    if i2tscore_cfd is not None:
+                        I2T_CFD_LOSS = F.cross_entropy(i2tscore_cfd, target)
+                        loss = cfg.MODEL.I2T_CF_DOMAIN_LOSS_WEIGHT * I2T_CFD_LOSS + loss
+
                     ORTH_LOSS = None
                     if orth is not None:
                         ORTH_LOSS = _domain_orth_loss(orth)
@@ -128,6 +141,7 @@ def make_loss(cfg, num_classes):    # modified by gu
                         'triplet': float(TRI_LOSS.detach()),
                         'i2t': None if I2TLOSS is None else float(I2TLOSS.detach()),
                         'i2t_cf': None if I2T_CF_LOSS is None else float(I2T_CF_LOSS.detach()),
+                        'i2t_cf_domain': None if I2T_CFD_LOSS is None else float(I2T_CFD_LOSS.detach()),
                         'orth': None if ORTH_LOSS is None else float(ORTH_LOSS.detach()),
                         'orth_domain': None if ORTH_LOSS is None else float(ORTH_LOSS.detach()),
                     }
