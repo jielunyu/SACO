@@ -114,6 +114,58 @@ class build_transformer(nn.Module):
         self.eval_purify = bool(getattr(cfg.MODEL, 'EVAL_PURIFY', False))
         self.probe_temp = float(getattr(cfg.MODEL, 'PROBE_TEMP', 0.05))
 
+        # Bounded-intervention helpers (all opt-in, SACO v1 compatible)
+        self.use_oracle = bool(getattr(cfg.MODEL, 'IDENTITY_ORACLE', False))
+        self.use_adaptive_cf = bool(getattr(cfg.MODEL, 'ADAPTIVE_CF', False))
+        self.cf_q_center = float(getattr(cfg.MODEL, 'CF_Q_CENTER', 0.24))
+        self.cf_q_temp = float(getattr(cfg.MODEL, 'CF_Q_TEMP', 0.02))
+
+        if self.use_oracle:
+            # Self-evolving identity oracle: an EMA copy of the visual encoder.
+            # Kept out of the module registry so it is not saved in checkpoints.
+            # Stored in fp32 so the small EMA increments are not lost to fp16.
+            import copy as _copy
+            teacher = _copy.deepcopy(self.image_encoder).float()
+            for p in teacher.parameters():
+                p.requires_grad_(False)
+            teacher.eval()
+            self.__dict__['_teacher_encoder'] = teacher
+        self.ema_momentum = float(getattr(cfg.MODEL, 'EMA_MOMENTUM', 0.0))
+
+        if self.use_adaptive_cf:
+            with torch.no_grad():
+                region = clip_model.encode_text(
+                    clip.tokenize(cfg.MODEL.CF_REGION_TEXT).cuda()).type(clip_model.dtype).detach().reshape(1, -1)
+            self.register_buffer("cf_region_text", region)
+            # q must be evaluated by a FROZEN CLIP encoder: the student feature
+            # drifts during Stage-2, which would make a fixed-centre sigmoid
+            # silently collapse to zero.
+            import copy as _copy
+            q_enc = _copy.deepcopy(self.image_encoder)
+            for p in q_enc.parameters():
+                p.requires_grad_(False)
+            q_enc.eval()
+            self.__dict__['_q_encoder'] = q_enc
+        else:
+            self.register_buffer("cf_region_text", torch.zeros(1, self.in_planes_proj))
+
+        # Text-driven semantic null-space: pure confounder text concepts
+        self.use_nullspace = bool(getattr(cfg.MODEL, 'NULL_SPACE', False))
+        if self.use_nullspace:
+            with torch.no_grad():
+                null_texts = (cfg.MODEL.NULL_DOMAIN_TEXT,
+                              cfg.MODEL.NULL_RIDE_TEXT,
+                              cfg.MODEL.NULL_WALK_TEXT)
+                null_embs = [clip_model.encode_text(clip.tokenize(t).cuda())
+                             .type(clip_model.dtype).detach().reshape(1, -1) for t in null_texts]
+            self.register_buffer("null_domain_text", null_embs[0])
+            self.register_buffer("null_ride_text", null_embs[1])
+            self.register_buffer("null_walk_text", null_embs[2])
+        else:
+            self.register_buffer("null_domain_text", torch.zeros(1, self.in_planes_proj))
+            self.register_buffer("null_ride_text", torch.zeros(1, self.in_planes_proj))
+            self.register_buffer("null_walk_text", torch.zeros(1, self.in_planes_proj))
+
         # Frozen text anchors used by the Stage-2 image-text alignment.
         # They are filled once by ``cache_text_features`` (called from the
         # Stage-2 processor) and never optimised: this keeps the identity
@@ -195,6 +247,18 @@ class build_transformer(nn.Module):
         coef = (v32 * d32).sum(1, keepdim=True) / (d32 * d32).sum(1, keepdim=True).clamp_min(eps)
         return (v32 - coef * d32).to(v.dtype)
 
+    @torch.no_grad()
+    def update_ema_teacher(self):
+        """EMA update of the self-evolving identity teacher (visual encoder only)."""
+        if not self.use_oracle or self.ema_momentum <= 0:
+            return
+        teacher = self.__dict__.get('_teacher_encoder', None)
+        if teacher is None:
+            return
+        m = self.ema_momentum
+        for p_q, p_k in zip(self.image_encoder.parameters(), teacher.parameters()):
+            p_k.data.mul_(m).add_(p_q.detach().data.float(), alpha=1.0 - m)
+
     def forward(self, x = None, label=None, get_image = False, get_text = False, cam_label= None, view_label=None,
                 is_counterfactual=False, mode=None):
         if get_text == True:
@@ -208,9 +272,10 @@ class build_transformer(nn.Module):
                 return image_features_proj[:,0]
         
         if self.model_name == 'RN50':
-            image_features_last, image_features, image_features_proj = self.image_encoder(x) 
-            img_feature_last = nn.functional.avg_pool2d(image_features_last, image_features_last.shape[2:4]).view(x.shape[0], -1) 
-            img_feature = nn.functional.avg_pool2d(image_features, image_features.shape[2:4]).view(x.shape[0], -1) 
+            teacher_feature = None
+            image_features_last, image_features, image_features_proj = self.image_encoder(x)
+            img_feature_last = nn.functional.avg_pool2d(image_features_last, image_features_last.shape[2:4]).view(x.shape[0], -1)
+            img_feature = nn.functional.avg_pool2d(image_features, image_features.shape[2:4]).view(x.shape[0], -1)
             img_feature_proj = image_features_proj[0]
 
         elif self.model_name == 'ViT-B-16':
@@ -222,10 +287,16 @@ class build_transformer(nn.Module):
                 cv_embed = self.sie_coe * self.cv_embed[view_label]
             else:
                 cv_embed = None
-            image_features_last, image_features, image_features_proj = self.image_encoder(x, cv_embed) 
+            image_features_last, image_features, image_features_proj = self.image_encoder(x, cv_embed)
             img_feature_last = image_features_last[:,0]
             img_feature = image_features[:,0]
             img_feature_proj = image_features_proj[:,0]
+            teacher_feature = None
+            if self.use_oracle:
+                with torch.no_grad():
+                    t_cv = cv_embed.float() if cv_embed is not None else None
+                    _, t_features, _ = self.__dict__['_teacher_encoder'](x.float(), t_cv)
+                teacher_feature = t_features[:, 0]
 
         feat = self.bottleneck(img_feature) 
         feat_proj = self.bottleneck_proj(img_feature_proj) 
@@ -262,7 +333,38 @@ class build_transformer(nn.Module):
             if self.use_asym and self.model_name == 'ViT-B-16':
                 orth = self._domain_addressing(image_features, image_features_proj)
 
-            return [cls_score, cls_score_proj], [img_feature_last, img_feature, img_feature_proj], img_feature_proj, logits_real, logits_cf, logits_cf_domain, orth
+            # Identity oracle: (student, frozen-teacher) features for L_anchor.
+            anchor = None
+            if self.use_oracle and teacher_feature is not None:
+                anchor = (img_feature, teacher_feature)
+
+            # Sample-level adaptive counterfactual weight q_i in (0, 1),
+            # computed with the FROZEN CLIP encoder (stable across Stage-2).
+            cf_weights = None
+            if self.use_adaptive_cf:
+                with torch.no_grad():
+                    q_cv = cv_embed if cv_embed is not None else None
+                    _, _, q_proj = self.__dict__['_q_encoder'](x, q_cv)
+                    v = nn.functional.normalize(q_proj[:, 0].float(), dim=-1)
+                    e = nn.functional.normalize(self.cf_region_text.float(), dim=-1)
+                    sim = (v * e).sum(dim=-1)
+                cf_weights = torch.sigmoid((sim - self.cf_q_center) / self.cf_q_temp)
+
+            # Semantic null-space: squared cosine of the projected CLS feature
+            # against pure confounder text concepts (domain / ride / walk).
+            null_terms = None
+            if self.use_nullspace:
+                v_null = nn.functional.normalize(img_feature_proj.float(), dim=-1)
+                terms = 0.0
+                for p in (self.null_domain_text, self.null_ride_text, self.null_walk_text):
+                    pn = nn.functional.normalize(p.float(), dim=-1)
+                    terms = terms + (v_null * pn).sum(dim=-1).pow(2)
+                null_terms = terms
+
+            return ([cls_score, cls_score_proj],
+                    [img_feature_last, img_feature, img_feature_proj],
+                    img_feature_proj, logits_real, logits_cf, logits_cf_domain,
+                    orth, anchor, cf_weights, null_terms)
 
         else:
             if self.use_asym and self.eval_purify and self.model_name == 'ViT-B-16':

@@ -73,6 +73,39 @@ _C.MODEL.DOMAIN_CF_TEXT = 'in a surveillance environment'
 _C.MODEL.I2T_CF_DOMAIN_LOSS_WEIGHT = 1.0
 
 # -----------------------------------------------------------------------------
+# Bounded counterfactual intervention (on top of SACO v1: state CF only)
+# -----------------------------------------------------------------------------
+# Identity Oracle: a frozen copy of the Stage-1 visual encoder anchors the
+# student feature so the counterfactual pull cannot drift away from identity.
+_C.MODEL.IDENTITY_ORACLE = False
+_C.MODEL.ANCHOR_LOSS_WEIGHT = 1.0
+# EMA momentum of the self-evolving teacher. 0 disables the EMA update (the
+# teacher then stays frozen at its initial weights).
+_C.MODEL.EMA_MOMENTUM = 0.999
+# Sample-level adaptive counterfactual weighting: q_i is derived from the CLIP
+# similarity between the image and a region text (legs/feet), so samples without
+# visible lower body receive little counterfactual pressure.
+_C.MODEL.ADAPTIVE_CF = False
+_C.MODEL.CF_REGION_TEXT = "a photo of a person's legs and feet"
+_C.MODEL.CF_Q_CENTER = 0.24
+_C.MODEL.CF_Q_TEMP = 0.02
+# Polarise q into a soft curriculum: softmax(q / T) * B per batch
+_C.MODEL.CF_Q_POLARIZE = False
+_C.MODEL.CF_Q_POL_TEMP = 0.5
+# Counterfactual INVARIANCE instead of alignment: penalise the KL divergence
+# between the prediction distributions under the real and counterfactual text
+# (P_real is stop-gradient).  Replaces the CE counterfactual term.
+_C.MODEL.CF_INVARIANCE = False
+_C.MODEL.INVARIANCE_LOSS_WEIGHT = 1.0
+# Text-driven semantic null-space projection: push the 512-d projected CLS
+# feature towards orthogonality with pure confounder text concepts.
+_C.MODEL.NULL_SPACE = False
+_C.MODEL.NULLSPACE_LOSS_WEIGHT = 0.5
+_C.MODEL.NULL_DOMAIN_TEXT = 'a surveillance camera background'
+_C.MODEL.NULL_RIDE_TEXT = 'riding a bicycle, wheels, handlebars'
+_C.MODEL.NULL_WALK_TEXT = 'a person walking on foot'
+
+# -----------------------------------------------------------------------------
 # Asymmetric decoupling (identity vs. domain)
 # -----------------------------------------------------------------------------
 # Only the *domain* direction is addressed and softly orthogonalised.  The
