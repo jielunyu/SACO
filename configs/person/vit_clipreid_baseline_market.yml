@@ -9,10 +9,9 @@ MODEL:
   TRIPLET_LOSS_WEIGHT : 1.0
   I2T_LOSS_WEIGHT : 1.0
   # ------------------------------------------------------------------
-  # Plain CLIP-ReID baseline: no state intervention, no triple addressing
+  # Plain CLIP-ReID baseline: no SCNI
   # ------------------------------------------------------------------
-  CAUSAL_STATE: False
-  TRIPLE_ADDRESSING: False
+  SCNI: False
 
 INPUT:
   SIZE_TRAIN: [256, 128]

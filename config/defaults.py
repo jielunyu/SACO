@@ -41,90 +41,21 @@ _C.MODEL.TRIPLET_LOSS_WEIGHT = 1.0
 _C.MODEL.I2T_LOSS_WEIGHT = 1.0
 
 # -----------------------------------------------------------------------------
-# Causal state intervention (Stage-2 counterfactual text alignment)
+# Source-Conditioned Nuisance Invariance (SCNI, Stage-2 only)
 # -----------------------------------------------------------------------------
-# Inject a fixed walk/ride state token block into the prompt and align the image
-# features with BOTH the native-state text and the opposite (counterfactual)
-# state text.  Disabled by default so existing configs keep the original
-# CLIP-ReID behaviour.
-_C.MODEL.CAUSAL_STATE = False
+# Two frozen text anchors share the same learnable identity context:
+#   ID-only    : [ID] with no explicit state or domain description
+#   source-bias: [ID] + the source motion-state description
+# A one-way KL keeps the source-bias prediction close to the ID-only one, so
+# the visual feature is not asked to rely on the explicit source condition.
+_C.MODEL.SCNI = False
+_C.MODEL.SCNI_LOSS_WEIGHT = 1.0
+_C.MODEL.SCNI_TEMP = 1.0
 # Native motion state of the *source* training set: 'walk' or 'ride'.
 _C.MODEL.NATIVE_STATE = 'walk'
-# Weight of the counterfactual image-text alignment loss.
-_C.MODEL.I2T_CF_LOSS_WEIGHT = 1.0
-# State descriptions used to build the causal dictionary.  The two strings
-# must tokenize to the same number of CLIP tokens (checked at build time).
+# The two state descriptions must tokenize to the same number of CLIP tokens.
 _C.MODEL.STATE_WALK_TEXT = 'walking on foot'
 _C.MODEL.STATE_RIDE_TEXT = 'riding a bicycle'
-
-# -----------------------------------------------------------------------------
-# Conditional global counterfactual (latent-space de-biasing, no visual surgery)
-# -----------------------------------------------------------------------------
-# A second, DOMAIN condition block is appended to the prompt so that three text
-# anchors exist per identity:
-#   real      : ID + native state + source domain
-#   cf_state  : ID + opposite state + source domain
-#   cf_domain : ID + native state + generic surveillance domain
-# The global CLS feature is aligned with all three; no patch-level probing,
-# pooling or geometric removal is involved.
-_C.MODEL.CF_DOMAIN = False
-_C.MODEL.DOMAIN_REAL_TEXT = 'in a market environment'
-_C.MODEL.DOMAIN_CF_TEXT = 'in a surveillance environment'
-_C.MODEL.I2T_CF_DOMAIN_LOSS_WEIGHT = 1.0
-
-# -----------------------------------------------------------------------------
-# Bounded counterfactual intervention (on top of SACO v1: state CF only)
-# -----------------------------------------------------------------------------
-# Identity Oracle: a frozen copy of the Stage-1 visual encoder anchors the
-# student feature so the counterfactual pull cannot drift away from identity.
-_C.MODEL.IDENTITY_ORACLE = False
-_C.MODEL.ANCHOR_LOSS_WEIGHT = 1.0
-# EMA momentum of the self-evolving teacher. 0 disables the EMA update (the
-# teacher then stays frozen at its initial weights).
-_C.MODEL.EMA_MOMENTUM = 0.999
-# Sample-level adaptive counterfactual weighting: q_i is derived from the CLIP
-# similarity between the image and a region text (legs/feet), so samples without
-# visible lower body receive little counterfactual pressure.
-_C.MODEL.ADAPTIVE_CF = False
-_C.MODEL.CF_REGION_TEXT = "a photo of a person's legs and feet"
-_C.MODEL.CF_Q_CENTER = 0.24
-_C.MODEL.CF_Q_TEMP = 0.02
-# Polarise q into a soft curriculum: softmax(q / T) * B per batch
-_C.MODEL.CF_Q_POLARIZE = False
-_C.MODEL.CF_Q_POL_TEMP = 0.5
-# Counterfactual INVARIANCE instead of alignment: penalise the KL divergence
-# between the prediction distributions under the real and counterfactual text
-# (P_real is stop-gradient).  Replaces the CE counterfactual term.
-_C.MODEL.CF_INVARIANCE = False
-_C.MODEL.INVARIANCE_LOSS_WEIGHT = 1.0
-# Text-driven semantic null-space projection: push the 512-d projected CLS
-# feature towards orthogonality with pure confounder text concepts.
-_C.MODEL.NULL_SPACE = False
-_C.MODEL.NULLSPACE_LOSS_WEIGHT = 0.5
-_C.MODEL.NULL_DOMAIN_TEXT = 'a surveillance camera background'
-_C.MODEL.NULL_RIDE_TEXT = 'riding a bicycle, wheels, handlebars'
-_C.MODEL.NULL_WALK_TEXT = 'a person walking on foot'
-
-# -----------------------------------------------------------------------------
-# Asymmetric decoupling (identity vs. domain)
-# -----------------------------------------------------------------------------
-# Only the *domain* direction is addressed and softly orthogonalised.  The
-# motion state is handled exclusively by the counterfactual text alignment:
-# there is no state probe and no state orthogonal term.
-_C.MODEL.ASYMMETRIC_DECOUPLING = False
-# Deprecated alias kept so old configs still load (maps to asymmetric decoupling)
-_C.MODEL.TRIPLE_ADDRESSING = False
-_C.MODEL.ORTH_LOSS_WEIGHT = 0.5
-# deprecated (no state orthogonality any more), kept for config compatibility
-_C.MODEL.ORTH_MUTUAL_WEIGHT = 0.0
-# softmax temperature of the patch-vs-probe attention
-_C.MODEL.PROBE_TEMP = 0.1
-# hard geometric removal at inference -- NOT recommended, kept for ablation only
-_C.MODEL.EVAL_PURIFY = False
-_C.MODEL.DOMAIN_PROBE_TEXT = 'surveillance camera environment, background'
-# deprecated state-probe texts, kept so old configs still load (unused)
-_C.MODEL.STATE_WALK_PROBE_TEXT = 'a person walking'
-_C.MODEL.STATE_RIDE_PROBE_TEXT = 'a person riding a bicycle'
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'

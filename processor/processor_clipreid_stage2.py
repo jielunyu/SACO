@@ -8,7 +8,6 @@ from utils.metrics import R1_mAP_eval
 from torch.cuda import amp
 import torch.distributed as dist
 from torch.nn import functional as F
-from loss.supcontrast import SupConLoss
 
 def do_train_stage2(cfg,
              model,
@@ -35,53 +34,29 @@ def do_train_stage2(cfg,
         model.to(local_rank)
         if torch.cuda.device_count() > 1:
             print('Using {} GPUs for training'.format(torch.cuda.device_count()))
-            model = nn.DataParallel(model)  
-            num_classes = model.module.num_classes
-        else:
-            num_classes = model.num_classes
+            model = nn.DataParallel(model)
 
     loss_meter = AverageMeter()
     acc_meter = AverageMeter()
 
     evaluator = R1_mAP_eval(num_query, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM)
     scaler = amp.GradScaler()
-    xent = SupConLoss(device)
     
     # train
     import time
     from datetime import timedelta
     all_start_time = time.monotonic()
 
-    # train
-    batch = cfg.SOLVER.STAGE2.IMS_PER_BATCH
-    i_ter = num_classes // batch
-    left = num_classes-batch* (num_classes//batch)
-    if left != 0 :
-        i_ter = i_ter+1
-    text_features = []
-    if cfg.MODEL.CAUSAL_STATE:
-        # Causal intervention: the model pre-computes both the native-state and
-        # the counterfactual-state text anchors (frozen) for every identity.
-        core_model = model.module if hasattr(model, 'module') else model
-        core_model.cache_text_features()
+    # The model pre-computes the frozen ID-only (and, when enabled, the
+    # source-bias) text anchors once before the epoch loop.
+    core_model = model.module if hasattr(model, 'module') else model
+    core_model.cache_text_features()
+    if cfg.MODEL.SCNI:
         logger.info(
-            "Causal state intervention ON | native={} | real text='{}' | cf text='{}' | lambda_cf={}".format(
+            "SCNI ON | native={} | source text='{}' | lambda_scni={} | temp={}".format(
                 cfg.MODEL.NATIVE_STATE,
                 cfg.MODEL.STATE_WALK_TEXT if cfg.MODEL.NATIVE_STATE == 'walk' else cfg.MODEL.STATE_RIDE_TEXT,
-                cfg.MODEL.STATE_RIDE_TEXT if cfg.MODEL.NATIVE_STATE == 'walk' else cfg.MODEL.STATE_WALK_TEXT,
-                cfg.MODEL.I2T_CF_LOSS_WEIGHT))
-        text_features = None
-    else:
-        with torch.no_grad():
-            for i in range(i_ter):
-                if i+1 != i_ter:
-                    l_list = torch.arange(i*batch, (i+1)* batch)
-                else:
-                    l_list = torch.arange(i*batch, num_classes)
-                with amp.autocast(enabled=True):
-                    text_feature = model(label = l_list, get_text = True)
-                text_features.append(text_feature.cpu())
-            text_features = torch.cat(text_features, 0).cuda()
+                cfg.MODEL.SCNI_LOSS_WEIGHT, cfg.MODEL.SCNI_TEMP))
 
     start_epoch = int(getattr(cfg.SOLVER.STAGE2, 'START_EPOCH', 1))
     if start_epoch > 1:
@@ -114,24 +89,15 @@ def do_train_stage2(cfg,
             else: 
                 target_view = None
             with amp.autocast(enabled=True):
-                score, feat, image_features, logits_real, logits_cf, logits_cf_domain, orth, anchor, cf_weights, null_terms = model(
-                    x = img, label = target, cam_label=target_cam, view_label=target_view)
-                if logits_real is None:
-                    logits = image_features @ text_features.t()
-                else:
-                    logits = logits_real
-                loss = loss_fn(score, feat, target, target_cam, logits, logits_cf,
-                               logits_cf_domain, orth, anchor, cf_weights, null_terms)
+                score, feat, image_features, logits_id, logits_src = model(
+                    x=img, label=target, cam_label=target_cam, view_label=target_view)
+                logits = logits_id
+                loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src)
 
             scaler.scale(loss).backward()
 
             scaler.step(optimizer)
             scaler.update()
-
-            # Self-evolving identity oracle: EMA update of the frozen teacher
-            core_model = model.module if hasattr(model, 'module') else model
-            if hasattr(core_model, 'update_ema_teacher'):
-                core_model.update_ema_teacher()
 
             if 'center' in cfg.MODEL.METRIC_LOSS_TYPE:
                 for param in center_criterion.parameters():
@@ -151,12 +117,11 @@ def do_train_stage2(cfg,
                     val = parts.get(key, None)
                     return 'n/a' if val is None else '{:.3f}'.format(val)
                 logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, "
-                            "L_id: {}, L_tri: {}, L_i2t: {}, L_i2t_cf: {}, L_i2t_cfd: {}, L_orth: {}, L_anc: {}, q: {}, L_null: {}, Base Lr: {:.2e}"
+                            "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, Base Lr: {:.2e}"
                             .format(epoch, (n_iter + 1), len(train_loader_stage2),
                                     loss_meter.avg, acc_meter.avg,
-                                    _fmt('id'), _fmt('triplet'), _fmt('i2t'), _fmt('i2t_cf'),
-                                    _fmt('i2t_cf_domain'), _fmt('orth'), _fmt('anchor'), _fmt('cf_q'),
-                                    _fmt('null'), scheduler.get_lr()[0]))
+                                    _fmt('id'), _fmt('triplet'), _fmt('i2t'), _fmt('scni'),
+                                    scheduler.get_lr()[0]))
 
         end_time = time.time()
         time_per_batch = (end_time - start_time) / (n_iter + 1)
