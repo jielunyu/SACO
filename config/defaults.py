@@ -57,6 +57,29 @@ _C.MODEL.NATIVE_STATE = 'walk'
 _C.MODEL.STATE_WALK_TEXT = 'walking on foot'
 _C.MODEL.STATE_RIDE_TEXT = 'riding a bicycle'
 
+# -----------------------------------------------------------------------------
+# SCIES: State-Conditioned Intervention via Evidence Stabilization
+# -----------------------------------------------------------------------------
+# During Stage-2 training, state-sensitive patch tokens are replaced by their
+# body-region mean with probability
+#   p = p_max * A_r^state * [rho + (1-rho) * (1 - R_r)]
+# where A_r is a prior state sensitivity and R_r is the offline identity
+# evidence reliability of the region.  Inference is unchanged.
+# mode: 'uniform' (budget-matched random token dropout control),
+#       'state'   (state prior only),
+#       'full'    (state prior x evidence reliability).
+_C.MODEL.SCIES = False
+_C.MODEL.SCIES_MODE = 'full'
+_C.MODEL.SCIES_P_MAX = 0.4
+_C.MODEL.SCIES_RHO = 0.5
+# Cumulative row boundaries of head / upper body / lower body for a 16x8 grid.
+_C.MODEL.SCIES_REGION_SPLIT = [2, 8, 16]
+# Prior state sensitivity A_r for the source motion state.
+_C.MODEL.SCIES_WALK_SENS = [0.1, 0.25, 0.6]
+_C.MODEL.SCIES_RIDE_SENS = [0.1, 0.35, 1.0]
+# .pt file produced by tools/compute_region_reliability.py
+_C.MODEL.SCIES_RELIABILITY = ''
+
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
 _C.MODEL.DIST_TRAIN = False

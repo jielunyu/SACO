@@ -215,27 +215,157 @@ class VisionTransformer(nn.Module):
         self.ln_post = LayerNorm(width)
         self.proj = nn.Parameter(scale * torch.randn(width, output_dim))
 
+        # ------------------------------------------------------------------
+        # SCIES: State-Conditioned Intervention via Evidence Stabilization.
+        #
+        # A state-conditioned perturbation set is defined on the patch tokens:
+        # each token is replaced, with probability p, by the mean token of its
+        # body region.  This removes high-frequency state evidence (gait,
+        # bicycle geometry) while preserving the region's coarse context and
+        # the CLS token's global receptive field.  The per-token probability is
+        #   p_{i,r} = p_max * A_r^s * [rho + (1 - rho) * (1 - R_r)]
+        # where A_r^s is the prior state sensitivity of region r and R_r is the
+        # offline identity-evidence reliability of the region.  R_r is computed
+        # once from frozen Stage-1 features and never receives gradients.
+        # ------------------------------------------------------------------
+        self.scies_enabled = False
+        self.scies_mode = 'full'
+        self.scies_p_max = 0.0
+        self.scies_rho = 0.5
+        self.scies_region_split = ()
+        self.scies_last_mask = None
+
+    def _scies_buffer(self, name, tensor):
+        """Set a non-persistent buffer (kept out of the CLIP state_dict)."""
+        if name in self._buffers:
+            self._buffers[name] = tensor
+        else:
+            self.register_buffer(name, tensor, persistent=False)
+
+    def configure_scies(self, mode, p_max, rho, region_split, walk_sens, ride_sens,
+                        reliability_path, native_state):
+        if self.h_resolution * self.w_resolution != self.positional_embedding.shape[0] - 1:
+            raise ValueError("SCIES requires a ViT image encoder")
+        split = tuple(int(v) for v in region_split)
+        if len(split) < 2 or split[-1] != self.h_resolution or list(split) != sorted(split):
+            raise ValueError(
+                "SCIES_REGION_SPLIT must be increasing row boundaries ending at {}, got {}".format(
+                    self.h_resolution, split))
+        n_regions = len(split)
+
+        if not reliability_path:
+            raise ValueError(
+                "MODEL.SCIES_RELIABILITY is empty. Run tools/compute_region_reliability.py first.")
+        ckpt = torch.load(reliability_path, map_location='cpu')
+        reliability = ckpt['reliability'] if isinstance(ckpt, dict) else ckpt
+        reliability = torch.as_tensor(reliability, dtype=torch.float32).reshape(-1)
+        if reliability.numel() != n_regions:
+            raise ValueError(
+                "reliability has {} regions but SCIES_REGION_SPLIT defines {}".format(
+                    reliability.numel(), n_regions))
+        if (reliability < 0).any() or (reliability > 1).any():
+            raise ValueError("region reliability must lie in [0, 1]")
+
+        sens = walk_sens if native_state == 'walk' else ride_sens
+        sens = torch.as_tensor(sens, dtype=torch.float32).reshape(-1)
+        if sens.numel() != n_regions:
+            raise ValueError(
+                "state sensitivity has {} regions, expected {}".format(sens.numel(), n_regions))
+
+        # Row-major token -> region assignment.
+        rows = torch.arange(self.h_resolution).repeat_interleave(self.w_resolution)
+        region_id = torch.zeros_like(rows)
+        for boundary in split[:-1]:
+            region_id = region_id + (rows >= boundary).long()
+
+        region_prob = float(p_max) * sens * (float(rho) + (1.0 - float(rho)) * (1.0 - reliability))
+        counts = torch.bincount(region_id, minlength=n_regions).float()
+        p_uniform = float((region_prob * counts).sum() / counts.sum())
+
+        if mode == 'uniform':
+            # Budget-matched random token dropout (E1 control): the expected
+            # number of perturbed tokens equals that of the full SCIES prior.
+            prob = torch.full((region_id.numel(),), p_uniform)
+        elif mode == 'state':
+            prob = (float(p_max) * sens)[region_id]
+        elif mode == 'full':
+            prob = region_prob[region_id]
+        else:
+            raise ValueError("Unknown SCIES mode {!r}".format(mode))
+
+        device = self.conv1.weight.device
+        self._scies_buffer('scies_prob', prob.to(device))
+        self._scies_buffer('scies_region_id', region_id.to(device))
+        self._scies_buffer('scies_reliability', reliability.to(device))
+        self._scies_buffer('scies_state_sens', sens.to(device))
+        self.scies_region_split = split
+        self.scies_mode = mode
+        self.scies_p_max = float(p_max)
+        self.scies_rho = float(rho)
+        self.scies_p_uniform = p_uniform
+        self.scies_enabled = True
+
+    def scies_summary(self):
+        probs = self.scies_prob.detach().float().cpu()
+        region_id = self.scies_region_id.detach().cpu()
+        by_region = [float(probs[region_id == r].mean())
+                     for r in range(len(self.scies_region_split))]
+        return {
+            'mode': self.scies_mode,
+            'p_max': self.scies_p_max,
+            'rho': self.scies_rho,
+            'mean_prob': float(probs.mean()),
+            'prob_by_region': by_region,
+            'reliability': [float(x) for x in self.scies_reliability.cpu()],
+            'state_sensitivity': [float(x) for x in self.scies_state_sens.cpu()],
+            'budget_matched_uniform': getattr(self, 'scies_p_uniform', None),
+        }
+
+    def _scies_perturb(self, x):
+        """Replace a random state-sensitive subset of patch tokens by region means."""
+        bsz = x.shape[0]
+        patch = x[:, 1:, :]
+        prob = self.scies_prob.to(device=patch.device, dtype=torch.float32)
+        mask = torch.bernoulli(prob.unsqueeze(0).expand(bsz, -1)).bool()
+        self.scies_last_mask = mask.detach()
+
+        grid = patch.reshape(bsz, self.h_resolution, self.w_resolution, patch.shape[-1])
+        means = []
+        start = 0
+        for end in self.scies_region_split:
+            means.append(grid[:, start:end].mean(dim=(1, 2)))
+            start = end
+        means = torch.stack(means, dim=1)                 # [B, R, D]
+        replacement = means[:, self.scies_region_id]      # [B, N, D]
+        patch = torch.where(mask.unsqueeze(-1), replacement, patch)
+        return torch.cat([x[:, :1], patch], dim=1)
+
     def forward(self, x: torch.Tensor, cv_emb = None):
         x = self.conv1(x)  # shape = [*, width, grid, grid]
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
         x = x.permute(0, 2, 1)  # shape = [*, grid ** 2, width]
         x = torch.cat([self.class_embedding.to(x.dtype) + torch.zeros(x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device), x], dim=1)  # shape = [*, grid ** 2 + 1, width]
-        if cv_emb != None: 
+        if cv_emb != None:
             x[:,0] = x[:,0] + cv_emb
         x = x + self.positional_embedding.to(x.dtype)
         x = self.ln_pre(x)
-        
-        x = x.permute(1, 0, 2)  # NLD -> LND
-        
-        x11 = self.transformer.resblocks[:11](x) 
-        x12 = self.transformer.resblocks[11](x11) 
-        x11 = x11.permute(1, 0, 2)  # LND -> NLD  
-        x12 = x12.permute(1, 0, 2)  # LND -> NLD  
 
-        x12 = self.ln_post(x12)  
+        # SCIES acts after patch/positional embedding and before the blocks.
+        # The CLS token is never perturbed.
+        if self.scies_enabled and self.training:
+            x = self._scies_perturb(x)
+
+        x = x.permute(1, 0, 2)  # NLD -> LND
+
+        x11 = self.transformer.resblocks[:11](x)
+        x12 = self.transformer.resblocks[11](x11)
+        x11 = x11.permute(1, 0, 2)  # LND -> NLD
+        x12 = x12.permute(1, 0, 2)  # LND -> NLD
+
+        x12 = self.ln_post(x12)
 
         if self.proj is not None:
-            xproj = x12 @ self.proj   
+            xproj = x12 @ self.proj
 
         return x11, x12, xproj
 

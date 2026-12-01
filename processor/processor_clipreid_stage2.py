@@ -57,6 +57,15 @@ def do_train_stage2(cfg,
                 cfg.MODEL.NATIVE_STATE,
                 cfg.MODEL.STATE_WALK_TEXT if cfg.MODEL.NATIVE_STATE == 'walk' else cfg.MODEL.STATE_RIDE_TEXT,
                 cfg.MODEL.SCNI_LOSS_WEIGHT, cfg.MODEL.SCNI_TEMP))
+    if cfg.MODEL.SCIES:
+        s = core_model.image_encoder.scies_summary()
+        logger.info(
+            "SCIES ON | mode={} | p_max={} | rho={} | mean_prob={:.4f} | "
+            "by_region={} | reliability={} | state_sensitivity={}".format(
+                s['mode'], s['p_max'], s['rho'], s['mean_prob'],
+                ['{:.3f}'.format(v) for v in s['prob_by_region']],
+                ['{:.3f}'.format(v) for v in s['reliability']],
+                ['{:.3f}'.format(v) for v in s['state_sensitivity']]))
 
     start_epoch = int(getattr(cfg.SOLVER.STAGE2, 'START_EPOCH', 1))
     if start_epoch > 1:

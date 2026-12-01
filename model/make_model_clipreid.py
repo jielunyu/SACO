@@ -86,6 +86,22 @@ class build_transformer(nn.Module):
 
         self.image_encoder = clip_model.visual
 
+        # SCIES: state-conditioned patch-token intervention during Stage 2.
+        # Disabled by default and inactive at inference.
+        self.use_scies = bool(getattr(cfg.MODEL, 'SCIES', False))
+        if self.use_scies:
+            if self.model_name != 'ViT-B-16':
+                raise ValueError("SCIES is implemented for ViT-B-16 only")
+            self.image_encoder.configure_scies(
+                mode=cfg.MODEL.SCIES_MODE,
+                p_max=cfg.MODEL.SCIES_P_MAX,
+                rho=cfg.MODEL.SCIES_RHO,
+                region_split=cfg.MODEL.SCIES_REGION_SPLIT,
+                walk_sens=cfg.MODEL.SCIES_WALK_SENS,
+                ride_sens=cfg.MODEL.SCIES_RIDE_SENS,
+                reliability_path=cfg.MODEL.SCIES_RELIABILITY,
+                native_state=cfg.MODEL.NATIVE_STATE)
+
         if cfg.MODEL.SIE_CAMERA and cfg.MODEL.SIE_VIEW:
             self.cv_embed = nn.Parameter(torch.zeros(camera_num * view_num, self.in_planes))
             trunc_normal_(self.cv_embed, std=.02)

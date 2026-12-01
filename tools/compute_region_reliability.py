@@ -1,0 +1,125 @@
+"""Offline identity-evidence reliability per body region for SCIES.
+
+For each region r (head / upper body / lower body), the frozen Stage-1 visual
+encoder produces a region-mean patch feature for every source training image.
+With mu_{c,r} the class mean and S_W^r / S_B^r the within-/between-class
+variances, the reliability is
+
+    R_r = S_B^r / (S_B^r + S_W^r)  in [0, 1].
+
+R_r is computed once, offline, and is never differentiated through: letting it
+receive gradients would let the model collapse the within-class variance to
+suppress the intervention.
+
+Example:
+    python tools/compute_region_reliability.py \
+        --config_file configs/person/vit_clipreid_baseline_market.yml \
+        --weight output2/baseline_market/ViT-B-16_stage1_120.pth \
+        --output output2/scies_reliability/market_region_reliability.pt
+"""
+import argparse
+import os
+import sys
+
+import torch
+import torch.nn.functional as F
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _PROJECT_ROOT)
+
+from config import cfg
+from datasets.make_dataloader_clipreid import make_dataloader
+from model.make_model_clipreid import make_model
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Compute SCIES region reliability')
+    parser.add_argument('--config_file', required=True)
+    parser.add_argument('--weight', required=True)
+    parser.add_argument('--output', default='output2/scies_reliability/market_region_reliability.pt')
+    parser.add_argument('--num_workers', type=int, default=8)
+    args = parser.parse_args()
+
+    cfg.merge_from_file(args.config_file)
+    cfg.defrost()
+    cfg.DATALOADER.NUM_WORKERS = args.num_workers
+    # The visual encoder is identical with or without SCIES; switch it off so
+    # this script does not need a reliability file to build the model.
+    cfg.MODEL.SCIES = False
+    cfg.freeze()
+
+    _, train_loader, _, _, num_classes, camera_num, view_num = make_dataloader(cfg)
+    model = make_model(cfg, num_class=num_classes, camera_num=camera_num, view_num=view_num).cuda()
+    model.load_param(args.weight)
+    model.eval()
+
+    encoder = model.image_encoder
+    h_res, w_res = encoder.h_resolution, encoder.w_resolution
+    split = [int(v) for v in cfg.MODEL.SCIES_REGION_SPLIT]
+    if split[-1] != h_res:
+        raise ValueError("SCIES_REGION_SPLIT must end at h_resolution={}, got {}".format(h_res, split))
+    n_regions = len(split)
+    dim = encoder.conv1.out_channels
+
+    sum_f = torch.zeros(num_classes, n_regions, dim, device='cuda')
+    sum_sq = torch.zeros_like(sum_f)
+    count = torch.zeros(num_classes, n_regions, device='cuda')
+
+    with torch.no_grad():
+        for n_iter, (img, vid, _, _) in enumerate(train_loader):
+            img = img.cuda()
+            vid = vid.cuda()
+            with torch.cuda.amp.autocast(enabled=True):
+                _, x12, _ = encoder(img)
+            patch = x12[:, 1:].float()                     # CLS is excluded
+            if patch.shape[1] != h_res * w_res:
+                raise ValueError("expected {} patch tokens, got {}".format(
+                    h_res * w_res, patch.shape[1]))
+            grid = patch.reshape(patch.shape[0], h_res, w_res, dim)
+
+            means = []
+            start = 0
+            for end in split:
+                means.append(grid[:, start:end].mean(dim=(1, 2)))
+                start = end
+            means = F.normalize(torch.stack(means, dim=1), dim=-1)   # [B, R, D]
+
+            sum_f.index_add_(0, vid, means)
+            sum_sq.index_add_(0, vid, means.pow(2))
+            count.index_add_(0, vid, torch.ones(means.shape[0], n_regions, device='cuda'))
+
+            if (n_iter + 1) % 50 == 0:
+                print('  batch {}/{}'.format(n_iter + 1, len(train_loader)))
+
+    denom = count.clamp_min(1)
+    mu = sum_f / denom.unsqueeze(-1)
+    var_w = (sum_sq / denom.unsqueeze(-1) - mu.pow(2)).clamp_min(0).mean(dim=-1)  # [C, R]
+    S_W = (var_w * count).sum(dim=0) / count.sum(dim=0)
+    mu_bar = (mu * count.unsqueeze(-1)).sum(dim=0) / count.sum(dim=0).unsqueeze(-1)
+    var_b = ((mu - mu_bar).pow(2) * count.unsqueeze(-1)).sum(dim=0) / count.sum(dim=0).unsqueeze(-1)
+    S_B = var_b.mean(dim=-1)
+    reliability = S_B / (S_B + S_W).clamp_min(1e-8)
+
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    num_images = int(count[:, 0].sum().item())
+    torch.save({
+        'reliability': reliability.cpu(),
+        'within_class': S_W.cpu(),
+        'between_class': S_B.cpu(),
+        'region_split': split,
+        'num_images': num_images,
+        'weight': args.weight,
+    }, args.output)
+
+    print('region split : {}'.format(split))
+    print('num images   : {}'.format(num_images))
+    print('S_W          : {}'.format(['{:.5f}'.format(float(v)) for v in S_W]))
+    print('S_B          : {}'.format(['{:.5f}'.format(float(v)) for v in S_B]))
+    print('reliability  : {}'.format(['{:.4f}'.format(float(v)) for v in reliability]))
+    print('saved to     : {}'.format(args.output))
+
+
+if __name__ == '__main__':
+    main()
