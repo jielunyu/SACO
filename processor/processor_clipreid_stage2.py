@@ -60,11 +60,12 @@ def do_train_stage2(cfg,
     if cfg.MODEL.SCIES:
         s = core_model.image_encoder.scies_summary()
         logger.info(
-            "SCIES ON | mode={} | p_max={} | rho={} | mean_prob={:.4f} | "
-            "by_region={} | reliability={} | state_sensitivity={}".format(
-                s['mode'], s['p_max'], s['rho'], s['mean_prob'],
+            "SCIEA ON | mode={} | p_max={} | strength={} | apply_prob={} | "
+            "warmup={} | ramp={} | mean_prob={:.4f} | by_region={} | "
+            "state_sensitivity={}".format(
+                s['mode'], s['p_max'], s['strength'], s['apply_prob'],
+                s['warmup_epochs'], s['ramp_epochs'], s['mean_prob'],
                 ['{:.3f}'.format(v) for v in s['prob_by_region']],
-                ['{:.3f}'.format(v) for v in s['reliability']],
                 ['{:.3f}'.format(v) for v in s['state_sensitivity']]))
 
     start_epoch = int(getattr(cfg.SOLVER.STAGE2, 'START_EPOCH', 1))
@@ -82,6 +83,9 @@ def do_train_stage2(cfg,
         evaluator.reset()
 
         scheduler.step()
+
+        if cfg.MODEL.SCIES:
+            core_model.image_encoder.set_scies_epoch(epoch)
 
         model.train()
         for n_iter, (img, vid, target_cam, target_view) in enumerate(train_loader_stage2):

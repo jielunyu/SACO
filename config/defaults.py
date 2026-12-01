@@ -58,27 +58,35 @@ _C.MODEL.STATE_WALK_TEXT = 'walking on foot'
 _C.MODEL.STATE_RIDE_TEXT = 'riding a bicycle'
 
 # -----------------------------------------------------------------------------
-# SCIES: State-Conditioned Intervention via Evidence Stabilization
+# SCIEA: State-Conditioned Identity Evidence Attenuation (SCIES v2)
 # -----------------------------------------------------------------------------
-# During Stage-2 training, state-sensitive patch tokens are replaced by their
-# body-region mean with probability
-#   p = p_max * A_r^state * [rho + (1-rho) * (1 - R_r)]
-# where A_r is a prior state sensitivity and R_r is the offline identity
-# evidence reliability of the region.  Inference is unchanged.
-# mode: 'uniform' (budget-matched random token dropout control),
-#       'state'   (state prior only),
-#       'full'    (state prior x evidence reliability).
+# During Stage-2 training, a sampled patch token has its visual content moved
+# part of the way toward its spatial-region mean:
+#   e <- e - eta * m * (e - mean_r(e))
+# The content is perturbed before the positional embedding is added, so every
+# token keeps its own spatial position.  The token-selection probability is
+# budget-matched across modes; a per-sample switch and a warm-up/ramp schedule
+# keep part of the training stream unperturbed.
+# mode: 'uniform' (random token selection control)
+#       'state'   (state-sensitivity prior A_r, same total budget)
 _C.MODEL.SCIES = False
-_C.MODEL.SCIES_MODE = 'full'
-_C.MODEL.SCIES_P_MAX = 0.4
-_C.MODEL.SCIES_RHO = 0.5
-# Cumulative row boundaries of head / upper body / lower body for a 16x8 grid.
+_C.MODEL.SCIES_MODE = 'uniform'
+# Mean per-token selection probability for the uniform mode.  In 'state' mode
+# the prior is rescaled so that its weighted mean equals this value.
+_C.MODEL.SCIES_P_MAX = 0.2
+# eta in the residual attenuation; eta=1 is hard region-mean replacement.
+_C.MODEL.SCIES_STRENGTH = 0.25
+# Per-sample probability of applying the operator at all.
+_C.MODEL.SCIES_APPLY_PROB = 0.5
+# No intervention during the first N epochs; then ramp over the next M epochs.
+_C.MODEL.SCIES_WARMUP_EPOCHS = 5
+_C.MODEL.SCIES_RAMP_EPOCHS = 5
+# Cumulative row boundaries of upper / middle / lower spatial regions for a
+# 16x8 grid.  These are coarse spatial partitions, not anatomical parts.
 _C.MODEL.SCIES_REGION_SPLIT = [2, 8, 16]
 # Prior state sensitivity A_r for the source motion state.
 _C.MODEL.SCIES_WALK_SENS = [0.1, 0.25, 0.6]
 _C.MODEL.SCIES_RIDE_SENS = [0.1, 0.35, 1.0]
-# .pt file produced by tools/compute_region_reliability.py
-_C.MODEL.SCIES_RELIABILITY = ''
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'

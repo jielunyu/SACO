@@ -95,11 +95,13 @@ class build_transformer(nn.Module):
             self.image_encoder.configure_scies(
                 mode=cfg.MODEL.SCIES_MODE,
                 p_max=cfg.MODEL.SCIES_P_MAX,
-                rho=cfg.MODEL.SCIES_RHO,
+                strength=cfg.MODEL.SCIES_STRENGTH,
+                apply_prob=cfg.MODEL.SCIES_APPLY_PROB,
                 region_split=cfg.MODEL.SCIES_REGION_SPLIT,
                 walk_sens=cfg.MODEL.SCIES_WALK_SENS,
                 ride_sens=cfg.MODEL.SCIES_RIDE_SENS,
-                reliability_path=cfg.MODEL.SCIES_RELIABILITY,
+                warmup_epochs=cfg.MODEL.SCIES_WARMUP_EPOCHS,
+                ramp_epochs=cfg.MODEL.SCIES_RAMP_EPOCHS,
                 native_state=cfg.MODEL.NATIVE_STATE)
 
         if cfg.MODEL.SIE_CAMERA and cfg.MODEL.SIE_VIEW:

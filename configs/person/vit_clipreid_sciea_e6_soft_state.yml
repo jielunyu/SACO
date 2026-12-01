@@ -10,16 +10,19 @@ MODEL:
   I2T_LOSS_WEIGHT : 1.0
   SCNI: False
   # ------------------------------------------------------------------
-  # E3: full SCIES (state prior x evidence reliability)
+  # E6: state-conditioned soft attenuation (budget-matched to E5)
+  # eta=0.25, apply_prob=0.5, warm-up + ramp; state prior A_r.
   # ------------------------------------------------------------------
   SCIES: True
-  SCIES_MODE: 'full'
-  SCIES_P_MAX: 0.4
-  SCIES_RHO: 0.5
+  SCIES_MODE: 'state'
+  SCIES_P_MAX: 0.2
+  SCIES_STRENGTH: 0.25
+  SCIES_APPLY_PROB: 0.5
+  SCIES_WARMUP_EPOCHS: 5
+  SCIES_RAMP_EPOCHS: 5
   SCIES_REGION_SPLIT: [2, 8, 16]
   SCIES_WALK_SENS: [0.1, 0.25, 0.6]
   SCIES_RIDE_SENS: [0.1, 0.35, 1.0]
-  SCIES_RELIABILITY: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/scies_reliability/market_region_reliability.pt'
 
 INPUT:
   SIZE_TRAIN: [256, 128]
@@ -73,16 +76,16 @@ TEST:
   EVAL: True
   IMS_PER_BATCH: 64
   RE_RANKING: False
-  WEIGHT: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/scies_e3_full/ViT-B-16_60.pth'
+  WEIGHT: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/sciea_e6_soft_state/ViT-B-16_60.pth'
   NECK_FEAT: 'before'
   FEAT_NORM: 'yes'
 
 DATASETS:
   NAMES: 'market1501'
   ROOT_DIR: '/mnt/sda/yjl/ReID/data'
-OUTPUT_DIR: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/scies_e3_full'
+OUTPUT_DIR: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/sciea_e6_soft_state'
 
-# All SCIES arms share the same Stage-1 checkpoint:
-# CUDA_VISIBLE_DEVICES=0 python train_clipreid.py --config_file configs/person/vit_clipreid_scies_e3_full.yml \
+# All SCIEA arms share the same Stage-1 checkpoint:
+# CUDA_VISIBLE_DEVICES=0 python train_clipreid.py --config_file configs/person/vit_clipreid_sciea_e6_soft_state.yml \
 #   SOLVER.STAGE2.RESUME_WEIGHT output2/baseline_market/ViT-B-16_stage1_120.pth
-# CUDA_VISIBLE_DEVICES=0 python test_clipreid.py --config_file configs/person/vit_clipreid_scies_e3_full.yml
+# CUDA_VISIBLE_DEVICES=0 python test_clipreid.py --config_file configs/person/vit_clipreid_sciea_e6_soft_state.yml

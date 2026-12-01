@@ -1,15 +1,18 @@
-"""Offline identity-evidence reliability per body region for SCIES.
+"""Offline identity-evidence reliability per spatial region (diagnostic only).
 
-For each region r (head / upper body / lower body), the frozen Stage-1 visual
-encoder produces a region-mean patch feature for every source training image.
-With mu_{c,r} the class mean and S_W^r / S_B^r the within-/between-class
+This is an offline analysis tool, not part of the current SCIEA training path:
+the v2 operator uses the state-sensitivity prior only.  The script is kept for
+future reliability-aware variants and for measuring how identity evidence is
+distributed across the coarse spatial partitions.
+
+For each region r (upper / middle / lower spatial region), the frozen Stage-1
+visual encoder produces a region-mean patch feature for every source training
+image.  With mu_{c,r} the class mean and S_W^r / S_B^r the within-/between-class
 variances, the reliability is
 
     R_r = S_B^r / (S_B^r + S_W^r)  in [0, 1].
 
-R_r is computed once, offline, and is never differentiated through: letting it
-receive gradients would let the model collapse the within-class variance to
-suppress the intervention.
+R_r is computed once, offline, and is never differentiated through.
 
 Example:
     python tools/compute_region_reliability.py \
