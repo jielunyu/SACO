@@ -123,7 +123,7 @@ class new_BikeReID(BaseImageDataset):
     """
 
     dataset_dir = "new_BikeReID/new_BikeReID"
-    def __init__(self, root='', verbose=True, pid_begin=0, **kwargs):
+    def __init__(self, root='', verbose=True, pid_begin=0, load_train=True, **kwargs):
         super(new_BikeReID, self).__init__()
         self.data_dir = osp.join(root, self.dataset_dir)
         self.train_dir = osp.join(self.data_dir, 'train')
@@ -133,7 +133,7 @@ class new_BikeReID(BaseImageDataset):
         self._check_before_run()    # 检查: 所有目录是否存在
         self.pid_begin = pid_begin
         
-        train = self._process_dir(self.train_dir, relabel=True)
+        train = self._process_dir(self.train_dir, relabel=True) if load_train else []
         query = self._process_dir(self.query_dir, relabel=False)
         gallery = self._process_dir(self.gallery_dir, relabel=False)
 

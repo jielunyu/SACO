@@ -20,6 +20,19 @@ def perturb_kl_loss(logits_clean, logits_perturb, temp):
     return F.kl_div(log_prob_perturb, prob_clean, reduction='batchmean')
 
 
+def sibe_loss(logits_pure, logits_bias, weights, temp):
+    """q-weighted KL(sg(P_pure) || P_bias) on the I2T head."""
+    if temp <= 0:
+        raise ValueError("MODEL.SIBE_TEMP must be > 0, got {}".format(temp))
+    prob_pure = F.softmax(logits_pure.detach().float() / temp, dim=1)
+    log_prob_bias = F.log_softmax(logits_bias.float() / temp, dim=1)
+    kl = F.kl_div(log_prob_bias, prob_pure, reduction='none').sum(dim=1)
+    if weights is None:
+        return kl.mean()
+    w = weights.detach().float()
+    return (kl * w).sum() / (w.sum() + 1e-6)
+
+
 def make_loss(cfg, num_classes):    # modified by gu
     sampler = cfg.DATALOADER.SAMPLER
     feat_dim = 2048
@@ -57,7 +70,7 @@ def make_loss(cfg, num_classes):    # modified by gu
 
     elif cfg.DATALOADER.SAMPLER == 'softmax_triplet':
         def loss_func(score, feat, target, target_cam, i2tscore=None, i2tscore_src=None,
-                      perturb_score=None):
+                      perturb_score=None, sibe_weights=None):
             # ``i2tscore``     : image-text logits with the ID-only anchor
             # ``i2tscore_src`` : image-text logits with the source-bias anchor
             if isinstance(score, list):
@@ -77,10 +90,16 @@ def make_loss(cfg, num_classes):    # modified by gu
                 I2TLOSS = xent(i2tscore, target)
                 loss = cfg.MODEL.I2T_LOSS_WEIGHT * I2TLOSS + loss
 
+            SIBE_LOSS = None
             SCNI_LOSS = None
             if i2tscore_src is not None:
-                SCNI_LOSS = _scni_loss(i2tscore, i2tscore_src)
-                loss = cfg.MODEL.SCNI_LOSS_WEIGHT * SCNI_LOSS + loss
+                if getattr(cfg.MODEL, 'SIBE', False):
+                    SIBE_LOSS = sibe_loss(i2tscore, i2tscore_src, sibe_weights,
+                                          cfg.MODEL.SIBE_TEMP)
+                    loss = cfg.MODEL.SIBE_LOSS_WEIGHT * SIBE_LOSS + loss
+                elif getattr(cfg.MODEL, 'SCNI', False):
+                    SCNI_LOSS = _scni_loss(i2tscore, i2tscore_src)
+                    loss = cfg.MODEL.SCNI_LOSS_WEIGHT * SCNI_LOSS + loss
 
             PERTURB_KL_LOSS = None
             if perturb_score is not None:
@@ -105,6 +124,8 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'triplet': float(TRI_LOSS.detach()),
                 'i2t': None if I2TLOSS is None else float(I2TLOSS.detach()),
                 'scni': None if SCNI_LOSS is None else float(SCNI_LOSS.detach()),
+                'sibe': None if SIBE_LOSS is None else float(SIBE_LOSS.detach()),
+                'sibe_q': None if sibe_weights is None else float(sibe_weights.detach().mean()),
                 'perturb_kl': None if PERTURB_KL_LOSS is None else float(PERTURB_KL_LOSS.detach()),
             }
 

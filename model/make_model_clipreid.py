@@ -128,9 +128,28 @@ class build_transformer(nn.Module):
         # SCNI text anchors: ID-only and source-bias.  Both are frozen in
         # Stage 2; ``cache_text_features`` fills them once before training.
         self.use_scni = bool(getattr(cfg.MODEL, 'SCNI', False))
+        self.use_sibe = bool(getattr(cfg.MODEL, 'SIBE', False))
+        self.use_sibe_q = self.use_sibe and bool(getattr(cfg.MODEL, 'SIBE_USE_Q', False))
+        self.sibe_q_split = [int(v) for v in cfg.MODEL.SCIES_REGION_SPLIT]
         self.register_buffer("text_features_id", torch.zeros(num_classes, self.in_planes_proj))
         self.register_buffer("text_features_src", torch.zeros(num_classes, self.in_planes_proj))
         self._text_features_ready = False
+
+        if self.use_sibe_q:
+            # q must come from the frozen Stage-1/CLIP encoder, not from the
+            # student encoder that is being adapted in Stage 2.
+            import copy as _copy
+            q_enc = _copy.deepcopy(self.image_encoder)
+            for p in q_enc.parameters():
+                p.requires_grad_(False)
+            q_enc.eval()
+            self.__dict__['_sibe_q_encoder'] = q_enc
+            with torch.no_grad():
+                q_text = clip_model.encode_text(
+                    clip.tokenize(cfg.MODEL.SIBE_Q_TEXT).cuda())
+            self.register_buffer("sibe_q_text", q_text.type(clip_model.dtype).detach())
+            self.sibe_q_center = float(cfg.MODEL.SIBE_Q_CENTER)
+            self.sibe_q_temp = float(cfg.MODEL.SIBE_Q_TEMP)
 
     def encode_text(self, label, mode='id'):
         """Text features for ``label`` under the ID-only or source-bias prompt."""
@@ -152,12 +171,34 @@ class build_transformer(nn.Module):
 
         with torch.cuda.amp.autocast(enabled=True):
             feats_id = encode_all('id')
-            feats_src = encode_all('source') if self.use_scni else feats_id
+            if self.use_sibe:
+                feats_src = encode_all('bias')
+            elif self.use_scni:
+                feats_src = encode_all('source')
+            else:
+                feats_src = feats_id
         self.text_features_id = feats_id.float()
         self.text_features_src = feats_src.float()
         self._text_features_ready = True
         if was_training:
             self.train()
+
+    @torch.no_grad()
+    def _sibe_q(self, x):
+        """Per-sample lower-region state evidence from the frozen encoder."""
+        q_enc = self.__dict__.get('_sibe_q_encoder', None)
+        if q_enc is None:
+            return None
+        _, _, q_proj = q_enc(x)
+        patch = q_proj[:, 1:].float()
+        h, w = self.image_encoder.h_resolution, self.image_encoder.w_resolution
+        grid = patch.reshape(patch.shape[0], h, w, patch.shape[-1])
+        lo, hi = self.sibe_q_split[-2], self.sibe_q_split[-1]
+        lower = grid[:, lo:hi].mean(dim=(1, 2))
+        lower = nn.functional.normalize(lower, dim=-1)
+        probe = nn.functional.normalize(self.sibe_q_text.float().reshape(-1), dim=-1)
+        cos = (lower * probe).sum(dim=-1)
+        return torch.sigmoid((cos - self.sibe_q_center) / self.sibe_q_temp)
 
     def forward(self, x=None, label=None, get_image=False, get_text=False,
                 cam_label=None, view_label=None, perturb=None):
@@ -228,13 +269,15 @@ class build_transformer(nn.Module):
             tf_id = self.text_features_id.to(img_feature_proj.dtype)
             logits_id = img_feature_proj @ tf_id.t()
             logits_src = None
-            if self.use_scni:
+            if self.use_scni or self.use_sibe:
                 tf_src = self.text_features_src.to(img_feature_proj.dtype)
                 logits_src = img_feature_proj @ tf_src.t()
 
+            sibe_weights = self._sibe_q(x) if self.use_sibe_q else None
+
             return ([cls_score, cls_score_proj],
                     [img_feature_last, img_feature, img_feature_proj],
-                    img_feature_proj, logits_id, logits_src)
+                    img_feature_proj, logits_id, logits_src, sibe_weights)
 
         if self.neck_feat == 'after':
             return torch.cat([feat, feat_proj], dim=1)
@@ -319,7 +362,9 @@ class PromptLearner(nn.Module):
         # source-bias prompt.  The learnable identity context (``cls_ctx``) and
         # every token before the insertion are shared with the ID-only prompt.
         # ------------------------------------------------------------------
-        self.use_state = bool(cfg is not None and getattr(cfg.MODEL, 'SCNI', False))
+        self.use_sibe = bool(cfg is not None and getattr(cfg.MODEL, 'SIBE', False))
+        self.use_state = bool(cfg is not None and
+                              (getattr(cfg.MODEL, 'SCNI', False) or self.use_sibe))
         native_state = cfg.MODEL.NATIVE_STATE if cfg is not None else 'walk'
         walk_text = cfg.MODEL.STATE_WALK_TEXT if cfg is not None else 'walking on foot'
         ride_text = cfg.MODEL.STATE_RIDE_TEXT if cfg is not None else 'riding a bicycle'
@@ -350,39 +395,65 @@ class PromptLearner(nn.Module):
         self.register_buffer("state_walk", state_embs['walk'])
         self.register_buffer("state_ride", state_embs['ride'])
 
+        # Fixed source-domain block for the SIBE bias anchor.
+        if cfg is not None:
+            domain_text = cfg.MODEL.SIBE_DOMAIN_TEXT
+        else:
+            domain_text = 'in a market environment'
+        domain_ids = clip.tokenize(domain_text).cuda()
+        domain_eot = int(domain_ids.argmax(dim=-1)[0].item())
+        with torch.no_grad():
+            domain_emb = token_embedding(domain_ids).type(dtype)
+        domain_tokens = domain_emb[0, 1:domain_eot, :].unsqueeze(0).contiguous()
+        self.n_domain = domain_tokens.shape[1]
+        self.register_buffer("domain_tokens", domain_tokens)
+
         # Prompt layout:
-        #   ID-only    : [SOS] "A photo of a" | ID ctx | "person" "." [EOS] pad
-        #   source-bias: [SOS] "A photo of a" | ID ctx | "person" STATE "." [EOS] pad
-        # The fixed state block replaces padding, so both prompts stay at the
-        # CLIP context length of 77 tokens.
+        #   ID-only : [SOS] "A photo of a" | ID ctx | "person" "." [EOS] pad
+        #   source  : ... | "person" STATE "." [EOS] pad
+        #   bias    : ... | "person" STATE DOMAIN "." [EOS] pad
         head_start = n_ctx + 1 + n_cls_ctx          # 9  -> "person"
         tail_start = head_start + 1                 # 10 -> "."
-        tail_len = self.context_length - (tail_start + self.n_state)
+        tail_len_src = self.context_length - (tail_start + self.n_state)
+        tail_len_bias = self.context_length - (tail_start + self.n_state + self.n_domain)
         self.register_buffer("token_suffix_head", embedding[:, head_start:head_start + 1, :])
-        self.register_buffer("token_suffix_tail", embedding[:, tail_start:tail_start + tail_len, :])
+        self.register_buffer("token_suffix_tail", embedding[:, tail_start:tail_start + tail_len_src, :])
+        self.register_buffer("token_suffix_tail_bias", embedding[:, tail_start:tail_start + tail_len_bias, :])
 
-        dummy = tokenized_prompts.new_full((1, self.n_state), 1)
+        dummy_src = tokenized_prompts.new_full((1, self.n_state), 1)
         tokenized_prompts_src = torch.cat(
-            [tokenized_prompts[:, :tail_start], dummy,
-             tokenized_prompts[:, tail_start:tail_start + tail_len]], dim=1)
+            [tokenized_prompts[:, :tail_start], dummy_src,
+             tokenized_prompts[:, tail_start:tail_start + tail_len_src]], dim=1)
+        dummy_bias = tokenized_prompts.new_full((1, self.n_state + self.n_domain), 1)
+        tokenized_prompts_bias = torch.cat(
+            [tokenized_prompts[:, :tail_start], dummy_bias,
+             tokenized_prompts[:, tail_start:tail_start + tail_len_bias]], dim=1)
 
         self.tokenized_prompts_id = tokenized_prompts
         self.tokenized_prompts_src = tokenized_prompts_src
-        self.eot_idx = tail_start + self.n_state + 1   # tail[0] is "."
+        self.tokenized_prompts_bias = tokenized_prompts_bias
+        self.eot_idx = tail_start + self.n_state + 1
+        self.eot_idx_bias = tail_start + self.n_state + self.n_domain + 1
 
         assert tokenized_prompts.shape[1] == self.context_length
         assert tokenized_prompts_src.shape[1] == self.context_length
+        assert tokenized_prompts_bias.shape[1] == self.context_length
         assert int(tokenized_prompts_src.argmax(dim=-1)[0].item()) == self.eot_idx
+        assert int(tokenized_prompts_bias.argmax(dim=-1)[0].item()) == self.eot_idx_bias
 
     def get_tokenized(self, mode):
+        if mode == 'bias' and self.use_sibe:
+            return self.tokenized_prompts_bias
         if mode == 'source' and self.use_state:
             return self.tokenized_prompts_src
         return self.tokenized_prompts_id
 
     def forward(self, label, mode='id'):
-        """Build prompts for the ID-only or source-bias text condition."""
-        if mode not in ('id', 'source'):
+        """Build prompts for the ID-only, source or bias text condition."""
+        if mode not in ('id', 'source', 'bias'):
             raise ValueError("Unknown prompt mode {!r}".format(mode))
+        if mode == 'bias' and not self.use_sibe:
+            raise ValueError("bias prompt requires MODEL.SIBE=True")
 
         cls_ctx = self.cls_ctx[label]
         b = label.shape[0]
@@ -393,6 +464,16 @@ class PromptLearner(nn.Module):
             return torch.cat([prefix, cls_ctx, suffix], dim=1)
 
         state = self.state_walk if self.native_state == 'walk' else self.state_ride
+        if mode == 'bias':
+            return torch.cat([
+                prefix,
+                cls_ctx,
+                self.token_suffix_head.expand(b, -1, -1),    # "person"
+                state.expand(b, -1, -1),                     # fixed state words
+                self.domain_tokens.expand(b, -1, -1),        # fixed domain words
+                self.token_suffix_tail_bias.expand(b, -1, -1),
+            ], dim=1)
+
         return torch.cat([
             prefix,
             cls_ctx,

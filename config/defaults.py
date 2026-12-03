@@ -100,6 +100,26 @@ _C.MODEL.PERTURB_STREAM = False
 _C.MODEL.PERTURB_KL_WEIGHT = 1.0
 _C.MODEL.PERTURB_KL_TEMP = 5.0
 
+# -----------------------------------------------------------------------------
+# SIBE: Source-Intrinsic Bias Erasure (text-level, single visual stream)
+# -----------------------------------------------------------------------------
+# The clean image is scored against two frozen text anchor sets that share the
+# same learnable identity context:
+#   pure : ID + "a photo of a person" (no state/domain words)
+#   bias : ID + source state + source domain
+# A one-way KL(sg(P_pure) || P_bias) on the I2T logits suppresses the semantic
+# channels that respond to the source state/domain while keeping the full image.
+# The optional q_i weights samples by how strongly the frozen Stage-1 encoder
+# sees state evidence in the lower spatial region.
+_C.MODEL.SIBE = False
+_C.MODEL.SIBE_LOSS_WEIGHT = 1.0
+_C.MODEL.SIBE_TEMP = 1.0
+_C.MODEL.SIBE_DOMAIN_TEXT = 'in a market environment'
+_C.MODEL.SIBE_USE_Q = True
+_C.MODEL.SIBE_Q_TEXT = "a person's legs walking"
+_C.MODEL.SIBE_Q_CENTER = 0.24
+_C.MODEL.SIBE_Q_TEMP = 0.05
+
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
 _C.MODEL.DIST_TRAIN = False

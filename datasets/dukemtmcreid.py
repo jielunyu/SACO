@@ -30,7 +30,7 @@ class DukeMTMCreID(BaseImageDataset):
     """
     dataset_dir = 'dukemtmcreid'
 
-    def __init__(self, root='', verbose=True, pid_begin=0, **kwargs):
+    def __init__(self, root='', verbose=True, pid_begin=0, load_train=True, **kwargs):
         super(DukeMTMCreID, self).__init__()
         self.dataset_dir = osp.join(root, self.dataset_dir)
         self.dataset_url = 'http://vision.cs.duke.edu/DukeMTMC/data/misc/DukeMTMC-reID.zip'
@@ -41,7 +41,7 @@ class DukeMTMCreID(BaseImageDataset):
         self._download_data()
         self._check_before_run()
 
-        train = self._process_dir(self.train_dir, relabel=True)
+        train = self._process_dir(self.train_dir, relabel=True) if load_train else []
         query = self._process_dir(self.query_dir, relabel=False)
         gallery = self._process_dir(self.gallery_dir, relabel=False)
 
