@@ -8,6 +8,7 @@ from utils.metrics import R1_mAP_eval
 from torch.cuda import amp
 import torch.distributed as dist
 from torch.nn import functional as F
+from loss.make_loss import perturb_kl_loss
 
 def do_train_stage2(cfg,
              model,
@@ -67,6 +68,10 @@ def do_train_stage2(cfg,
                 s['warmup_epochs'], s['ramp_epochs'], s['mean_prob'],
                 ['{:.3f}'.format(v) for v in s['prob_by_region']],
                 ['{:.3f}'.format(v) for v in s['state_sensitivity']]))
+    if cfg.MODEL.PERTURB_STREAM:
+        logger.info(
+            "PSAC ON | twin-stream | lambda_kl={} | kl_temp={}".format(
+                cfg.MODEL.PERTURB_KL_WEIGHT, cfg.MODEL.PERTURB_KL_TEMP))
 
     start_epoch = int(getattr(cfg.SOLVER.STAGE2, 'START_EPOCH', 1))
     if start_epoch > 1:
@@ -101,13 +106,32 @@ def do_train_stage2(cfg,
                 target_view = target_view.to(device)
             else: 
                 target_view = None
-            with amp.autocast(enabled=True):
-                score, feat, image_features, logits_id, logits_src = model(
-                    x=img, label=target, cam_label=target_cam, view_label=target_view)
-                logits = logits_id
-                loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src)
+            if cfg.MODEL.PERTURB_STREAM:
+                with amp.autocast(enabled=True):
+                    score, feat, image_features, logits_id, logits_src = model(
+                        x=img, label=target, cam_label=target_cam,
+                        view_label=target_view, perturb=False)
+                    logits = logits_id
+                    loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src)
+                # Back-propagate the clean objective first so its graph is freed
+                # before the perturbed stream allocates a second forward graph.
+                scaler.scale(loss).backward()
 
-            scaler.scale(loss).backward()
+                with amp.autocast(enabled=True):
+                    _, _, _, logits_perturb, _ = model(
+                        x=img, label=target, cam_label=target_cam,
+                        view_label=target_view, perturb=True)
+                kl_loss = perturb_kl_loss(logits_id, logits_perturb,
+                                          cfg.MODEL.PERTURB_KL_TEMP)
+                loss_fn.last_losses['perturb_kl'] = float(kl_loss.detach())
+                scaler.scale(cfg.MODEL.PERTURB_KL_WEIGHT * kl_loss).backward()
+            else:
+                with amp.autocast(enabled=True):
+                    score, feat, image_features, logits_id, logits_src = model(
+                        x=img, label=target, cam_label=target_cam, view_label=target_view)
+                    logits = logits_id
+                    loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src)
+                scaler.scale(loss).backward()
 
             scaler.step(optimizer)
             scaler.update()
@@ -130,11 +154,11 @@ def do_train_stage2(cfg,
                     val = parts.get(key, None)
                     return 'n/a' if val is None else '{:.3f}'.format(val)
                 logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, "
-                            "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, Base Lr: {:.2e}"
+                            "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_kl: {}, Base Lr: {:.2e}"
                             .format(epoch, (n_iter + 1), len(train_loader_stage2),
                                     loss_meter.avg, acc_meter.avg,
                                     _fmt('id'), _fmt('triplet'), _fmt('i2t'), _fmt('scni'),
-                                    scheduler.get_lr()[0]))
+                                    _fmt('perturb_kl'), scheduler.get_lr()[0]))
 
         end_time = time.time()
         time_per_batch = (end_time - start_time) / (n_iter + 1)

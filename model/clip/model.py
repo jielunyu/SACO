@@ -230,6 +230,7 @@ class VisionTransformer(nn.Module):
         # stream free of intervention.
         # ------------------------------------------------------------------
         self.scies_enabled = False
+        self.scies_apply_now = False
         self.scies_mode = 'uniform'
         self.scies_p_max = 0.0
         self.scies_strength = 1.0
@@ -296,6 +297,7 @@ class VisionTransformer(nn.Module):
         self.scies_ramp_epochs = int(ramp_epochs)
         self.scies_epoch = None
         self.scies_enabled = True
+        self.scies_apply_now = True
 
     def set_scies_epoch(self, epoch):
         """Set the current Stage-2 epoch for the warm-up/ramp schedule."""
@@ -361,7 +363,7 @@ class VisionTransformer(nn.Module):
 
         # SCIEA acts on visual content only; positional encodings are added
         # afterwards, so every token keeps its original spatial position.
-        if self.scies_enabled and self.training:
+        if self.scies_enabled and self.scies_apply_now and self.training:
             patch = self._scies_perturb_content(patch)
 
         cls = self.class_embedding.to(patch.dtype) + torch.zeros(

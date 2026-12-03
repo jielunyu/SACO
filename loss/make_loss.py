@@ -11,6 +11,15 @@ from .triplet_loss import TripletLoss
 from .center_loss import CenterLoss
 
 
+def perturb_kl_loss(logits_clean, logits_perturb, temp):
+    """KL(sg(P_clean) || P_perturb) with the clean distribution detached."""
+    if temp <= 0:
+        raise ValueError("MODEL.PERTURB_KL_TEMP must be > 0, got {}".format(temp))
+    prob_clean = F.softmax(logits_clean.detach().float() / temp, dim=1)
+    log_prob_perturb = F.log_softmax(logits_perturb.float() / temp, dim=1)
+    return F.kl_div(log_prob_perturb, prob_clean, reduction='batchmean')
+
+
 def make_loss(cfg, num_classes):    # modified by gu
     sampler = cfg.DATALOADER.SAMPLER
     feat_dim = 2048
@@ -47,7 +56,8 @@ def make_loss(cfg, num_classes):    # modified by gu
             return xent(score, target)
 
     elif cfg.DATALOADER.SAMPLER == 'softmax_triplet':
-        def loss_func(score, feat, target, target_cam, i2tscore=None, i2tscore_src=None):
+        def loss_func(score, feat, target, target_cam, i2tscore=None, i2tscore_src=None,
+                      perturb_score=None):
             # ``i2tscore``     : image-text logits with the ID-only anchor
             # ``i2tscore_src`` : image-text logits with the source-bias anchor
             if isinstance(score, list):
@@ -72,11 +82,30 @@ def make_loss(cfg, num_classes):    # modified by gu
                 SCNI_LOSS = _scni_loss(i2tscore, i2tscore_src)
                 loss = cfg.MODEL.SCNI_LOSS_WEIGHT * SCNI_LOSS + loss
 
+            PERTURB_KL_LOSS = None
+            if perturb_score is not None:
+                temp = float(getattr(cfg.MODEL, 'PERTURB_KL_TEMP', 1.0))
+                if temp <= 0:
+                    raise ValueError("MODEL.PERTURB_KL_TEMP must be > 0, got {}".format(temp))
+                # Prefer the image-text (retrieval) head: it is far more
+                # sensitive to the visual perturbation than the classifier head.
+                if i2tscore is not None:
+                    clean_score = i2tscore
+                elif isinstance(score, list):
+                    clean_score = score[0]
+                else:
+                    clean_score = score
+                clean_score = clean_score.float()
+                perturb_score = perturb_score.float()
+                PERTURB_KL_LOSS = perturb_kl_loss(clean_score, perturb_score, temp)
+                loss = cfg.MODEL.PERTURB_KL_WEIGHT * PERTURB_KL_LOSS + loss
+
             loss_func.last_losses = {
                 'id': float(ID_LOSS.detach()),
                 'triplet': float(TRI_LOSS.detach()),
                 'i2t': None if I2TLOSS is None else float(I2TLOSS.detach()),
                 'scni': None if SCNI_LOSS is None else float(SCNI_LOSS.detach()),
+                'perturb_kl': None if PERTURB_KL_LOSS is None else float(PERTURB_KL_LOSS.detach()),
             }
 
             return loss

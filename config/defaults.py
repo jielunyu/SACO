@@ -88,6 +88,18 @@ _C.MODEL.SCIES_REGION_SPLIT = [2, 8, 16]
 _C.MODEL.SCIES_WALK_SENS = [0.1, 0.25, 0.6]
 _C.MODEL.SCIES_RIDE_SENS = [0.1, 0.35, 1.0]
 
+# -----------------------------------------------------------------------------
+# State-Perturbed Asymmetric Consistency (PSAC, twin-stream Stage-2)
+# -----------------------------------------------------------------------------
+# The clean stream keeps the full image and provides the standard ID/triplet/
+# I2T supervision.  A second, perturbed stream runs the same encoder with the
+# SCIEA operator enabled and is trained with
+#   KL(sg(P_clean) || P_perturb)
+# so the encoder must recover identity evidence from the remaining regions.
+_C.MODEL.PERTURB_STREAM = False
+_C.MODEL.PERTURB_KL_WEIGHT = 1.0
+_C.MODEL.PERTURB_KL_TEMP = 5.0
+
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
 _C.MODEL.DIST_TRAIN = False

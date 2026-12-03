@@ -89,6 +89,9 @@ class build_transformer(nn.Module):
         # SCIES: state-conditioned patch-token intervention during Stage 2.
         # Disabled by default and inactive at inference.
         self.use_scies = bool(getattr(cfg.MODEL, 'SCIES', False))
+        self.perturb_stream = bool(getattr(cfg.MODEL, 'PERTURB_STREAM', False))
+        if self.perturb_stream and not self.use_scies:
+            raise ValueError("MODEL.PERTURB_STREAM requires MODEL.SCIES")
         if self.use_scies:
             if self.model_name != 'ViT-B-16':
                 raise ValueError("SCIES is implemented for ViT-B-16 only")
@@ -157,7 +160,7 @@ class build_transformer(nn.Module):
             self.train()
 
     def forward(self, x=None, label=None, get_image=False, get_text=False,
-                cam_label=None, view_label=None):
+                cam_label=None, view_label=None, perturb=None):
         if get_text == True:
             return self.encode_text(label, mode='id')
 
@@ -167,6 +170,25 @@ class build_transformer(nn.Module):
                 return image_features_proj[0]
             elif self.model_name == 'ViT-B-16':
                 return image_features_proj[:, 0]
+
+        if self.training:
+            if self.perturb_stream and perturb is None:
+                raise ValueError(
+                    "PERTURB_STREAM requires an explicit perturb=True/False on each "
+                    "training forward")
+            if self.use_scies:
+                # The clean stream disables the operator; the perturbed stream
+                # enables it.  A single-stream SCIES config uses perturb=None and
+                # therefore applies the operator as before.
+                self.image_encoder.scies_apply_now = True if perturb is None else bool(perturb)
+            if perturb is True:
+                # The perturbed stream must not update the BatchNorm running
+                # statistics (the clean stream is the one that does).
+                self.bottleneck.eval()
+                self.bottleneck_proj.eval()
+            else:
+                self.bottleneck.train()
+                self.bottleneck_proj.train()
 
         if self.model_name == 'RN50':
             image_features_last, image_features, image_features_proj = self.image_encoder(x)
