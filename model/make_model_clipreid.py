@@ -145,6 +145,14 @@ class build_transformer(nn.Module):
         self.patch_shuffle_rows = (getattr(self.image_encoder, 'h_resolution', 1) // 2,
                                    getattr(self.image_encoder, 'h_resolution', 1))
         self.sibe_q_split = [int(v) for v in cfg.MODEL.SCIES_REGION_SPLIT]
+        region_domain_sens = torch.as_tensor(
+            cfg.MODEL.SIBE_REGION_DOMAIN_SENS, dtype=torch.float32).reshape(-1)
+        if region_domain_sens.numel() != len(self.sibe_q_split):
+            raise ValueError(
+                "SIBE_REGION_DOMAIN_SENS must have {} entries".format(
+                    len(self.sibe_q_split)))
+        self.register_buffer('sibe_region_domain_sens', region_domain_sens,
+                             persistent=False)
         self.register_buffer("text_features_id", torch.zeros(num_classes, self.in_planes_proj))
         self.register_buffer("text_features_src", torch.zeros(num_classes, self.in_planes_proj))
         self.register_buffer("text_features_domain", torch.zeros(num_classes, self.in_planes_proj))
@@ -158,7 +166,11 @@ class build_transformer(nn.Module):
             for p in q_enc.parameters():
                 p.requires_grad_(False)
             q_enc.eval()
-            self.__dict__['_sibe_q_encoder'] = q_enc
+            # Register the frozen teacher as a real submodule so it follows
+            # .cuda()/.to() and DataParallel/DDP replication.  It is excluded
+            # from state_dict to keep checkpoints the same size as before.
+            self.sibe_q_encoder = q_enc
+            self._register_state_dict_hook(self._strip_q_encoder_state)
             with torch.no_grad():
                 q_text = clip_model.encode_text(
                     clip.tokenize(cfg.MODEL.SIBE_Q_TEXT).cuda())
@@ -196,6 +208,19 @@ class build_transformer(nn.Module):
                     raise ValueError(
                         "SIBE_RC_RELIABILITY feat_dim {} does not match {}".format(
                             saved_dim, self.in_planes_proj))
+                saved_space = ckpt.get('feat_space')
+                if saved_space is not None and saved_space != 'xproj':
+                    raise ValueError(
+                        "SIBE_RC_RELIABILITY feat_space '{}' is not 'xproj'".format(
+                            saved_space))
+                expect_stage1 = getattr(cfg.MODEL, 'SIBE_RC_EXPECT_STAGE1', '')
+                saved_weight = ckpt.get('weight')
+                if expect_stage1 and saved_weight is not None:
+                    if expect_stage1 not in str(saved_weight):
+                        raise ValueError(
+                            "SIBE_RC_RELIABILITY was computed from '{}', expected "
+                            "a checkpoint containing '{}'".format(
+                                saved_weight, expect_stage1))
             if reliability.numel() != n_regions:
                 raise ValueError(
                     "SIBE_RC_RELIABILITY has {} regions, expected {}".format(
@@ -221,6 +246,19 @@ class build_transformer(nn.Module):
                                  w_text.type(clip_model.dtype).detach())
             self.register_buffer('sibe_rc_ride_text',
                                  r_text.type(clip_model.dtype).detach())
+
+    def _strip_q_encoder_state(self, module, state_dict, prefix, local_metadata):
+        """Keep the frozen teacher out of checkpoints (it is re-created)."""
+        teacher = prefix + 'sibe_q_encoder.'
+        for key in [k for k in state_dict if k.startswith(teacher)]:
+            del state_dict[key]
+
+    def train(self, mode=True):
+        super().train(mode)
+        teacher = getattr(self, 'sibe_q_encoder', None)
+        if teacher is not None:
+            teacher.eval()
+        return self
 
     def encode_text(self, label, mode='id'):
         """Text features for ``label`` under the ID-only or source-bias prompt."""
@@ -264,7 +302,7 @@ class build_transformer(nn.Module):
     @torch.no_grad()
     def _sibe_q(self, x):
         """Per-sample state and domain evidence from the frozen encoder."""
-        q_enc = self.__dict__.get('_sibe_q_encoder', None)
+        q_enc = getattr(self, 'sibe_q_encoder', None)
         if q_enc is None:
             return None, None, None
         _, _, q_proj = q_enc(x)
@@ -314,7 +352,7 @@ class build_transformer(nn.Module):
         return q_state, q_domain, q_regions
 
     def forward(self, x=None, label=None, get_image=False, get_text=False,
-                cam_label=None, view_label=None, perturb=None):
+                cam_label=None, view_label=None, perturb=None, x_weak=None):
         if get_text == True:
             return self.encode_text(label, mode='id')
 
@@ -349,7 +387,7 @@ class build_transformer(nn.Module):
         sibe_weights = None
         shuffle_mask = None
         if self.training and self.use_sibe_q:
-            q_state, q_domain, q_regions = self._sibe_q(x)
+            q_state, q_domain, q_regions = self._sibe_q(x_weak if x_weak is not None else x)
             sibe_weights = (q_state, q_domain, q_regions)
             if self.use_patch_shuffle and self.training and q_state is not None:
                 shuffle_mask = (q_state > self.patch_shuffle_threshold).float()
@@ -422,9 +460,24 @@ class build_transformer(nn.Module):
                     ldom_r = torch.einsum('brd,cd->brc', feats, tf_dom)
                 if self.use_sibe_rc:
                     region_w = self.sibe_rc_sens * (1.0 - self.sibe_rc_reliability)
+                    # Domain risk uses its own prior A_r^D; reusing the state
+                    # sensitivity A_r^S would not be a domain-weighted KL.
+                    region_w_domain = (self.sibe_region_domain_sens *
+                                       (1.0 - self.sibe_rc_reliability))
+                    region_rel = self.sibe_rc_reliability
                 else:
                     region_w = torch.ones(len(self.sibe_q_split), device=feats.device)
-                region_logits = (lid_r, lsrc_r, ldom_r, region_w)
+                    region_w_domain = region_w
+                    region_rel = None
+                with torch.no_grad():
+                    feat_norm = feats.norm(dim=-1).mean(dim=0)
+                    id_dir = nn.functional.normalize(tf_id.float(), dim=-1)
+                    src_dir = nn.functional.normalize(tf_src.float(), dim=-1)
+                    anchor_cos = (id_dir * src_dir).sum(dim=-1).mean()
+                    region_diag = {'feat_norm': feat_norm,
+                                   'anchor_cos': anchor_cos}
+                region_logits = (lid_r, lsrc_r, ldom_r, region_w, region_rel,
+                                 region_w_domain, region_diag)
 
             return ([cls_score, cls_score_proj],
                     [img_feature_last, img_feature, img_feature_proj],

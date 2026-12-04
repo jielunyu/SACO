@@ -104,10 +104,17 @@ def do_train_stage2(cfg,
             core_model.image_encoder.set_scies_epoch(epoch)
 
         model.train()
-        for n_iter, (img, vid, target_cam, target_view) in enumerate(train_loader_stage2):
+        for n_iter, batch in enumerate(train_loader_stage2):
             optimizer.zero_grad()
             optimizer_center.zero_grad()
+            if len(batch) == 5:
+                img, img_weak, vid, target_cam, target_view = batch
+            else:
+                img, vid, target_cam, target_view = batch
+                img_weak = None
             img = img.to(device)
+            if img_weak is not None:
+                img_weak = img_weak.to(device)
             target = vid.to(device)
             if cfg.MODEL.SIE_CAMERA:
                 target_cam = target_cam.to(device)
@@ -121,7 +128,7 @@ def do_train_stage2(cfg,
                 with amp.autocast(enabled=True):
                     score, feat, image_features, logits_id, logits_src, _, _, _ = model(
                         x=img, label=target, cam_label=target_cam,
-                        view_label=target_view, perturb=False)
+                        view_label=target_view, perturb=False, x_weak=img_weak)
                     logits = logits_id
                     loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src)
                 # Back-propagate the clean objective first so its graph is freed
@@ -131,7 +138,7 @@ def do_train_stage2(cfg,
                 with amp.autocast(enabled=True):
                     _, _, _, logits_perturb, _, _, _, _ = model(
                         x=img, label=target, cam_label=target_cam,
-                        view_label=target_view, perturb=True)
+                        view_label=target_view, perturb=True, x_weak=img_weak)
                 kl_loss = perturb_kl_loss(logits_id, logits_perturb,
                                           cfg.MODEL.PERTURB_KL_TEMP)
                 loss_fn.last_losses['perturb_kl'] = float(kl_loss.detach())
@@ -139,7 +146,8 @@ def do_train_stage2(cfg,
             else:
                 with amp.autocast(enabled=True):
                     score, feat, image_features, logits_id, logits_src, logits_domain, sibe_weights, region_logits = model(
-                        x=img, label=target, cam_label=target_cam, view_label=target_view)
+                        x=img, label=target, cam_label=target_cam,
+                        view_label=target_view, x_weak=img_weak)
                     logits = logits_id
                     loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src,
                                    None, sibe_weights, logits_domain, region_logits)
@@ -165,10 +173,14 @@ def do_train_stage2(cfg,
                 def _fmt(key):
                     val = parts.get(key, None)
                     return 'n/a' if val is None else '{:.3f}'.format(val)
+                def _fmt6(key):
+                    val = parts.get(key, None)
+                    return 'n/a' if val is None else '{:.6f}'.format(val)
                 logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, "
                             "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_sibe: {}, "
                             "L_sibes: {}, L_sibed: {}, L_reg: {}, "
-                            "L_reg_r: {}/{}/{}, q: {}, q_r: {}/{}/{}, qd: {}, "
+                            "L_reg_r: {}/{}/{}, L_regid: {}, id_r: {}/{}/{}, "
+                            "q: {}, q_r: {}/{}/{}, qd: {}, "
                             "L_kl: {}, Base Lr: {:.2e}"
                             .format(epoch, (n_iter + 1), len(train_loader_stage2),
                                     loss_meter.avg, acc_meter.avg,
@@ -176,10 +188,24 @@ def do_train_stage2(cfg,
                                     _fmt('sibe'), _fmt('sibe_state'), _fmt('sibe_domain'),
                                     _fmt('sibe_region'),
                                     _fmt('sibe_reg_r0'), _fmt('sibe_reg_r1'), _fmt('sibe_reg_r2'),
+                                    _fmt('sibe_region_id'),
+                                    _fmt('sibe_id_r0'), _fmt('sibe_id_r1'), _fmt('sibe_id_r2'),
                                     _fmt('sibe_q'),
                                     _fmt('sibe_q_r0'), _fmt('sibe_q_r1'), _fmt('sibe_q_r2'),
                                     _fmt('sibe_qd'),
                                     _fmt('perturb_kl'), scheduler.get_lr()[0]))
+                logger.info(
+                    "REGION DIAG | raw_kl: {}/{}/{} | w_kl: {}/{}/{} | "
+                    "id_H: {}/{}/{} | st_H: {}/{}/{} | "
+                    "logit_std: {}/{}/{} | feat_norm: {}/{}/{} | anchor_cos: {}"
+                    .format(
+                        _fmt6('sibe_rawkl_r0'), _fmt6('sibe_rawkl_r1'), _fmt6('sibe_rawkl_r2'),
+                        _fmt6('sibe_reg_r0'), _fmt6('sibe_reg_r1'), _fmt6('sibe_reg_r2'),
+                        _fmt6('sibe_ident_r0'), _fmt6('sibe_ident_r1'), _fmt6('sibe_ident_r2'),
+                        _fmt6('sibe_stent_r0'), _fmt6('sibe_stent_r1'), _fmt6('sibe_stent_r2'),
+                        _fmt6('sibe_logitstd_r0'), _fmt6('sibe_logitstd_r1'), _fmt6('sibe_logitstd_r2'),
+                        _fmt6('sibe_norm_r0'), _fmt6('sibe_norm_r1'), _fmt6('sibe_norm_r2'),
+                        _fmt6('sibe_anchor_cos')))
 
         end_time = time.time()
         time_per_batch = (end_time - start_time) / (n_iter + 1)

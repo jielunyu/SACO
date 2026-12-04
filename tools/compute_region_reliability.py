@@ -41,6 +41,9 @@ def main():
     parser.add_argument('--weight', required=True)
     parser.add_argument('--output', default='output2/scies_reliability/market_region_reliability.pt')
     parser.add_argument('--num_workers', type=int, default=8)
+    parser.add_argument('--weighting', choices=['count', 'pid'], default='count',
+                        help='count: weight identities by image count (legacy); '
+                             'pid: equal weight per identity')
     args = parser.parse_args()
 
     cfg.merge_from_file(args.config_file)
@@ -103,19 +106,42 @@ def main():
     S_B = var_b.mean(dim=-1)
     reliability = S_B / (S_B + S_W).clamp_min(1e-8)
 
+    # Equal weight per identity: measures the average per-class discriminability
+    # instead of letting high-frequency PIDs dominate the estimate.
+    S_W_pid = var_w.mean(dim=0)
+    mu_bar_pid = mu.mean(dim=0)
+    S_B_pid = ((mu - mu_bar_pid).pow(2)).mean(dim=0).mean(dim=-1)
+    reliability_pid = S_B_pid / (S_B_pid + S_W_pid).clamp_min(1e-8)
+
+    selected = reliability if args.weighting == 'count' else reliability_pid
+
+    def _rank(x):
+        order = x.argsort()
+        ranks = torch.empty_like(order, dtype=torch.float32)
+        ranks[order] = torch.arange(len(x), dtype=torch.float32)
+        return ranks
+
+    rank_corr = torch.corrcoef(
+        torch.stack([_rank(reliability), _rank(reliability_pid)]))[0, 1]
+
     out_dir = os.path.dirname(os.path.abspath(args.output))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     num_images = int(count[:, 0].sum().item())
     torch.save({
-        'reliability': reliability.cpu(),
+        'reliability': selected.cpu(),
+        'reliability_count_weighted': reliability.cpu(),
+        'reliability_pid_equal': reliability_pid.cpu(),
         'within_class': S_W.cpu(),
         'between_class': S_B.cpu(),
+        'within_class_pid_equal': S_W_pid.cpu(),
+        'between_class_pid_equal': S_B_pid.cpu(),
         'region_split': split,
         'num_images': num_images,
         'weight': args.weight,
         'feat_space': 'xproj',
         'feat_dim': int(dim),
+        'weighting': args.weighting,
     }, args.output)
 
     print('region split : {}'.format(split))
@@ -123,6 +149,9 @@ def main():
     print('S_W          : {}'.format(['{:.5f}'.format(float(v)) for v in S_W]))
     print('S_B          : {}'.format(['{:.5f}'.format(float(v)) for v in S_B]))
     print('reliability  : {}'.format(['{:.4f}'.format(float(v)) for v in reliability]))
+    print('R pid-equal  : {}'.format(['{:.4f}'.format(float(v)) for v in reliability_pid]))
+    print('rank corr    : {:.4f}'.format(float(rank_corr)))
+    print('selected     : {}'.format(args.weighting))
     print('saved to     : {}'.format(args.output))
 
 

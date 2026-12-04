@@ -129,8 +129,25 @@ def make_loss(cfg, num_classes):    # modified by gu
             SIBE_REGION_DOMAIN = None
             SIBE_REGION_STATE_PARTS = None
             SIBE_REGION_Q = None
+            SIBE_REGION_ID = None
+            SIBE_REGION_ID_PARTS = None
+            SIBE_REGION_RAW_KL = None
+            SIBE_REGION_ID_ENTROPY = None
+            SIBE_REGION_STATE_ENTROPY = None
+            SIBE_REGION_LOGIT_STD = None
+            SIBE_REGION_FEAT_NORM = None
+            SIBE_ANCHOR_COS = None
             if region_logits is not None and getattr(cfg.MODEL, 'SIBE_REGION_LOSS', False):
-                lid_r, lsrc_r, ldom_r, region_w = region_logits
+                region_w_domain = None
+                region_diag = None
+                if len(region_logits) >= 7:
+                    (lid_r, lsrc_r, ldom_r, region_w, region_rel,
+                     region_w_domain, region_diag) = region_logits[:7]
+                elif len(region_logits) == 5:
+                    lid_r, lsrc_r, ldom_r, region_w, region_rel = region_logits
+                else:
+                    lid_r, lsrc_r, ldom_r, region_w = region_logits[:4]
+                    region_rel = None
                 temp = float(cfg.MODEL.SIBE_TEMP)
                 if temp <= 0:
                     raise ValueError("MODEL.SIBE_TEMP must be > 0, got {}".format(temp))
@@ -154,17 +171,61 @@ def make_loss(cfg, num_classes):    # modified by gu
                 weighted_s = kl_s * w_s
                 SIBE_REGION_STATE = weighted_s.mean()
                 SIBE_REGION_STATE_PARTS = weighted_s.mean(dim=0).detach()
-                SIBE_REGION_LOSS = SIBE_REGION_STATE
+                state_weight = float(getattr(cfg.MODEL, 'SIBE_REGION_STATE_WEIGHT', 1.0))
+                domain_weight = float(getattr(cfg.MODEL, 'SIBE_REGION_DOMAIN_WEIGHT', 0.0))
+                SIBE_REGION_LOSS = state_weight * SIBE_REGION_STATE
                 if (ldom_r is not None and
                         getattr(cfg.MODEL, 'SIBE_REGION_DOMAIN_LOSS', False)):
                     kl_d = F.kl_div(F.log_softmax(ldom_r.float() / temp, dim=-1),
                                     p_id, reduction='none').sum(dim=-1)
+                    if region_w_domain is not None:
+                        base_w_d = region_w_domain.detach().float().view(1, -1)
+                        base_w_d = base_w_d / base_w_d.mean().clamp_min(1e-6)
+                    else:
+                        base_w_d = base_w
                     if q_domain is not None:
                         q_d = q_domain.detach().float().unsqueeze(1).expand_as(kl_d)
                     else:
                         q_d = torch.ones_like(kl_d)
-                    SIBE_REGION_DOMAIN = (kl_d * base_w * q_d).mean()
-                    SIBE_REGION_LOSS = SIBE_REGION_LOSS + SIBE_REGION_DOMAIN
+                    SIBE_REGION_DOMAIN = (kl_d * base_w_d * q_d).mean()
+                    SIBE_REGION_LOSS = SIBE_REGION_LOSS + domain_weight * SIBE_REGION_DOMAIN
+                if getattr(cfg.MODEL, 'SIBE_REGION_ID_LOSS', False):
+                    # Direct identity supervision prevents the region KL from
+                    # being satisfied by uniformly uninformative region
+                    # predictions.  Regions with higher identity reliability
+                    # carry more of the classification loss.
+                    n_regions = lid_r.shape[1]
+                    target_r = target.view(-1, 1).expand(-1, n_regions)
+                    log_prob = F.log_softmax(lid_r.float(), dim=-1)
+                    nll = -log_prob.gather(
+                        -1, target_r.unsqueeze(-1)).squeeze(-1)
+                    if cfg.MODEL.IF_LABELSMOOTH == 'on':
+                        part_ce = 0.9 * nll - 0.1 * log_prob.mean(dim=-1)
+                    else:
+                        part_ce = nll
+                    if region_rel is not None:
+                        rel = region_rel.detach().float()
+                    else:
+                        rel = torch.ones(n_regions, device=part_ce.device)
+                    beta = (rel + 1e-6) / (rel.sum() + n_regions * 1e-6)
+                    SIBE_REGION_ID = (part_ce * beta.unsqueeze(0)).sum(dim=1).mean()
+                    SIBE_REGION_ID_PARTS = part_ce.detach().mean(dim=0)
+                    loss = (cfg.MODEL.SIBE_REGION_ID_WEIGHT * SIBE_REGION_ID + loss)
+
+                # Diagnostics: low KL is only meaningful together with the
+                # identity/state prediction entropies and the region feature
+                # scale.  Text-anchor similarity is computed in the model.
+                with torch.no_grad():
+                    SIBE_REGION_RAW_KL = kl_s.mean(dim=0).detach()
+                    SIBE_REGION_ID_ENTROPY = -(
+                        p_id * p_id.clamp_min(1e-8).log()).sum(dim=-1).mean(dim=0)
+                    p_state = F.softmax(lsrc_r.detach().float() / temp, dim=-1)
+                    SIBE_REGION_STATE_ENTROPY = -(
+                        p_state * p_state.clamp_min(1e-8).log()).sum(dim=-1).mean(dim=0)
+                    SIBE_REGION_LOGIT_STD = lid_r.detach().float().std(dim=-1).mean(dim=0)
+                    if region_diag is not None:
+                        SIBE_REGION_FEAT_NORM = region_diag.get('feat_norm')
+                        SIBE_ANCHOR_COS = region_diag.get('anchor_cos')
                 loss = cfg.MODEL.SIBE_REGION_WEIGHT * SIBE_REGION_LOSS + loss
 
             PERTURB_KL_LOSS = None
@@ -198,8 +259,25 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'sibe_region': None if SIBE_REGION_LOSS is None else float(SIBE_REGION_LOSS.detach()),
                 'sibe_region_state': None if SIBE_REGION_STATE is None else float(SIBE_REGION_STATE.detach()),
                 'sibe_region_domain': None if SIBE_REGION_DOMAIN is None else float(SIBE_REGION_DOMAIN.detach()),
+                'sibe_region_id': None if SIBE_REGION_ID is None else float(SIBE_REGION_ID.detach()),
                 'perturb_kl': None if PERTURB_KL_LOSS is None else float(PERTURB_KL_LOSS.detach()),
             }
+            if SIBE_REGION_ID_PARTS is not None:
+                for r, val in enumerate(SIBE_REGION_ID_PARTS.tolist()):
+                    loss_func.last_losses['sibe_id_r{}'.format(r)] = val
+            region_series = (
+                ('sibe_rawkl_r', SIBE_REGION_RAW_KL),
+                ('sibe_ident_r', SIBE_REGION_ID_ENTROPY),
+                ('sibe_stent_r', SIBE_REGION_STATE_ENTROPY),
+                ('sibe_logitstd_r', SIBE_REGION_LOGIT_STD),
+                ('sibe_norm_r', SIBE_REGION_FEAT_NORM),
+            )
+            for name, values in region_series:
+                if values is not None:
+                    for r, val in enumerate(values.tolist()):
+                        loss_func.last_losses['{}{}'.format(name, r)] = val
+            if SIBE_ANCHOR_COS is not None:
+                loss_func.last_losses['sibe_anchor_cos'] = float(SIBE_ANCHOR_COS)
             if SIBE_REGION_Q is not None:
                 for r, val in enumerate(SIBE_REGION_Q.tolist()):
                     loss_func.last_losses['sibe_q_r{}'.format(r)] = val

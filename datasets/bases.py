@@ -88,6 +88,27 @@ class ImageDataset(Dataset):
         return img, pid, camid, trackid, img_path.split('/')[-1]
 
 
+class TwoViewImageDataset(Dataset):
+    """Returns a strongly and a weakly augmented view of the same crop.
+
+    The transform is responsible for sharing the geometric parameters
+    (flip / crop) between the two views.
+    """
+
+    def __init__(self, dataset, transform=None):
+        self.dataset = dataset
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        img_path, pid, camid, trackid = self.dataset[index]
+        img = read_image(img_path)
+        strong, weak = self.transform(img)
+        return strong, weak, pid, camid, trackid, img_path.split('/')[-1]
+
+
 # =========================================================================
 # 新增的 State-Aware & Subgroup Dataset (专用于 Stage 2 训练)
 # =========================================================================

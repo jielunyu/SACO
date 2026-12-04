@@ -137,6 +137,9 @@ _C.MODEL.SIBE_SHUFFLE_Q_THRESHOLD = 0.55
 # per-region identity reliability R_r and state-sensitivity prior A_r.
 _C.MODEL.SIBE_RC = False
 _C.MODEL.SIBE_RC_RELIABILITY = ''
+# Optional substring of the Stage-1 checkpoint that produced the reliability
+# file; a mismatch raises instead of silently reusing stale statistics.
+_C.MODEL.SIBE_RC_EXPECT_STAGE1 = ''
 _C.MODEL.SIBE_RC_MU = [0.0, 0.0, 0.0]
 _C.MODEL.SIBE_RC_TAU = [0.02, 0.02, 0.02]
 # Region-wise semantic invariance: per-region I2T KL, not only a global CLS KL.
@@ -145,6 +148,21 @@ _C.MODEL.SIBE_REGION_WEIGHT = 1.0
 # The region-domain KL applies a global background anchor to every body
 # region; it is off by default until its benefit is verified.
 _C.MODEL.SIBE_REGION_DOMAIN_LOSS = False
+# Separate budgets for the region state and region domain invariance terms.
+# SIBE_REGION_WEIGHT remains an overall multiplier for backward compat.
+_C.MODEL.SIBE_REGION_STATE_WEIGHT = 1.0
+_C.MODEL.SIBE_REGION_DOMAIN_WEIGHT = 0.0
+# Domain-sensitivity prior A_r^D for the region-domain KL.  The state
+# sensitivity A_r^S must not be reused here; uniform is the neutral default
+# until a domain-specific prior is measured.
+_C.MODEL.SIBE_REGION_DOMAIN_SENS = [1.0, 1.0, 1.0]
+# Region identity supervision: CE on each region's ID-anchor logits,
+# weighted by the region's identity reliability.
+_C.MODEL.SIBE_REGION_ID_LOSS = False
+_C.MODEL.SIBE_REGION_ID_WEIGHT = 0.1
+# Estimate q from a weakly augmented view that shares geometry with the
+# strongly augmented student view (Random Erasing only on the latter).
+_C.MODEL.SIBE_WEAK_VIEW = False
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
