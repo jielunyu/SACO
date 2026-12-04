@@ -167,12 +167,18 @@ def do_train_stage2(cfg,
                     return 'n/a' if val is None else '{:.3f}'.format(val)
                 logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, "
                             "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_sibe: {}, "
-                            "L_sibes: {}, L_sibed: {}, L_reg: {}, q: {}, qd: {}, L_kl: {}, Base Lr: {:.2e}"
+                            "L_sibes: {}, L_sibed: {}, L_reg: {}, "
+                            "L_reg_r: {}/{}/{}, q: {}, q_r: {}/{}/{}, qd: {}, "
+                            "L_kl: {}, Base Lr: {:.2e}"
                             .format(epoch, (n_iter + 1), len(train_loader_stage2),
                                     loss_meter.avg, acc_meter.avg,
                                     _fmt('id'), _fmt('triplet'), _fmt('i2t'), _fmt('scni'),
                                     _fmt('sibe'), _fmt('sibe_state'), _fmt('sibe_domain'),
-                                    _fmt('sibe_region'), _fmt('sibe_q'), _fmt('sibe_qd'),
+                                    _fmt('sibe_region'),
+                                    _fmt('sibe_reg_r0'), _fmt('sibe_reg_r1'), _fmt('sibe_reg_r2'),
+                                    _fmt('sibe_q'),
+                                    _fmt('sibe_q_r0'), _fmt('sibe_q_r1'), _fmt('sibe_q_r2'),
+                                    _fmt('sibe_qd'),
                                     _fmt('perturb_kl'), scheduler.get_lr()[0]))
 
         end_time = time.time()

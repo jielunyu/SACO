@@ -142,6 +142,9 @@ _C.MODEL.SIBE_RC_TAU = [0.02, 0.02, 0.02]
 # Region-wise semantic invariance: per-region I2T KL, not only a global CLS KL.
 _C.MODEL.SIBE_REGION_LOSS = False
 _C.MODEL.SIBE_REGION_WEIGHT = 1.0
+# The region-domain KL applies a global background anchor to every body
+# region; it is off by default until its benefit is verified.
+_C.MODEL.SIBE_REGION_DOMAIN_LOSS = False
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'

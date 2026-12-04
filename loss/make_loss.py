@@ -99,9 +99,11 @@ def make_loss(cfg, num_classes):    # modified by gu
             SCNI_LOSS = None
             q_state = None
             q_domain = None
+            q_regions = None
             if isinstance(sibe_weights, tuple):
                 q_state = sibe_weights[0]
                 q_domain = sibe_weights[1] if len(sibe_weights) > 1 else None
+                q_regions = sibe_weights[2] if len(sibe_weights) > 2 else None
             else:
                 q_state = sibe_weights
             if i2tscore_src is not None:
@@ -125,6 +127,8 @@ def make_loss(cfg, num_classes):    # modified by gu
             SIBE_REGION_LOSS = None
             SIBE_REGION_STATE = None
             SIBE_REGION_DOMAIN = None
+            SIBE_REGION_STATE_PARTS = None
+            SIBE_REGION_Q = None
             if region_logits is not None and getattr(cfg.MODEL, 'SIBE_REGION_LOSS', False):
                 lid_r, lsrc_r, ldom_r, region_w = region_logits
                 temp = float(cfg.MODEL.SIBE_TEMP)
@@ -133,20 +137,33 @@ def make_loss(cfg, num_classes):    # modified by gu
                 p_id = F.softmax(lid_r.detach().float() / temp, dim=-1)
                 kl_s = F.kl_div(F.log_softmax(lsrc_r.float() / temp, dim=-1),
                                 p_id, reduction='none').sum(dim=-1)
-                w_s = region_w.view(1, -1).float()
-                if q_state is not None:
-                    w_s = w_s * q_state.detach().float().unsqueeze(1)
-                SIBE_REGION_STATE = ((kl_s * w_s).mean() /
-                                     region_w.float().mean().clamp_min(1e-6))
+                # Normalise the region prior to mean 1, then apply the
+                # per-sample, per-region state evidence q_regions.  The old
+                # implementation broadcast a single global q_state, which
+                # erased the differences in state evidence between regions.
+                base_w = region_w.detach().float().view(1, -1)
+                base_w = base_w / base_w.mean().clamp_min(1e-6)
+                if q_regions is not None:
+                    q_r = q_regions.detach().float()
+                    SIBE_REGION_Q = q_r.mean(dim=0)
+                elif q_state is not None:
+                    q_r = q_state.detach().float().unsqueeze(1).expand_as(kl_s)
+                else:
+                    q_r = torch.ones_like(kl_s)
+                w_s = base_w * q_r
+                weighted_s = kl_s * w_s
+                SIBE_REGION_STATE = weighted_s.mean()
+                SIBE_REGION_STATE_PARTS = weighted_s.mean(dim=0).detach()
                 SIBE_REGION_LOSS = SIBE_REGION_STATE
-                if ldom_r is not None:
+                if (ldom_r is not None and
+                        getattr(cfg.MODEL, 'SIBE_REGION_DOMAIN_LOSS', False)):
                     kl_d = F.kl_div(F.log_softmax(ldom_r.float() / temp, dim=-1),
                                     p_id, reduction='none').sum(dim=-1)
-                    w_d = region_w.view(1, -1).float()
                     if q_domain is not None:
-                        w_d = w_d * q_domain.detach().float().unsqueeze(1)
-                    SIBE_REGION_DOMAIN = ((kl_d * w_d).mean() /
-                                          region_w.float().mean().clamp_min(1e-6))
+                        q_d = q_domain.detach().float().unsqueeze(1).expand_as(kl_d)
+                    else:
+                        q_d = torch.ones_like(kl_d)
+                    SIBE_REGION_DOMAIN = (kl_d * base_w * q_d).mean()
                     SIBE_REGION_LOSS = SIBE_REGION_LOSS + SIBE_REGION_DOMAIN
                 loss = cfg.MODEL.SIBE_REGION_WEIGHT * SIBE_REGION_LOSS + loss
 
@@ -183,6 +200,12 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'sibe_region_domain': None if SIBE_REGION_DOMAIN is None else float(SIBE_REGION_DOMAIN.detach()),
                 'perturb_kl': None if PERTURB_KL_LOSS is None else float(PERTURB_KL_LOSS.detach()),
             }
+            if SIBE_REGION_Q is not None:
+                for r, val in enumerate(SIBE_REGION_Q.tolist()):
+                    loss_func.last_losses['sibe_q_r{}'.format(r)] = val
+            if SIBE_REGION_STATE_PARTS is not None:
+                for r, val in enumerate(SIBE_REGION_STATE_PARTS.tolist()):
+                    loss_func.last_losses['sibe_reg_r{}'.format(r)] = val
 
             return loss
     else:
