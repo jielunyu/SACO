@@ -25,7 +25,7 @@ class Market1501(BaseImageDataset):
     """
     dataset_dir = 'market'
 
-    def __init__(self, root='', verbose=True, pid_begin = 0, **kwargs):
+    def __init__(self, root='', verbose=True, pid_begin = 0, load_train=True, **kwargs):
         super(Market1501, self).__init__()
         self.dataset_dir = osp.join(root, self.dataset_dir)
         self.train_dir = osp.join(self.dataset_dir, 'bounding_box_train')
@@ -34,7 +34,7 @@ class Market1501(BaseImageDataset):
 
         self._check_before_run()
         self.pid_begin = pid_begin
-        train = self._process_dir(self.train_dir, relabel=True)
+        train = self._process_dir(self.train_dir, relabel=True) if load_train else []
         query = self._process_dir(self.query_dir, relabel=False)
         gallery = self._process_dir(self.gallery_dir, relabel=False)
 

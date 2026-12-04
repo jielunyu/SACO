@@ -356,10 +356,31 @@ class VisionTransformer(nn.Module):
         replacement = means[:, self.scies_region_id]      # [B, N, D]
         return patch - self.scies_strength * mask.unsqueeze(-1) * (patch - replacement)
 
-    def forward(self, x: torch.Tensor, cv_emb = None):
+    def _shuffle_lower_patches(self, patch, mask):
+        """Permute the lower-region tokens of the selected samples.
+
+        The multiset of patch tokens (and therefore the colour/appearance
+        statistics) is preserved, but the spatial geometry is destroyed.
+        """
+        b = patch.shape[0]
+        start = (self.h_resolution // 2) * self.w_resolution
+        end = self.h_resolution * self.w_resolution
+        region = patch[:, start:end]
+        n = region.shape[1]
+        perm = torch.argsort(torch.rand(b, n, device=patch.device), dim=1)
+        shuffled = torch.gather(
+            region, 1, perm.unsqueeze(-1).expand(-1, -1, patch.shape[-1]))
+        m = mask.to(patch.dtype).view(b, 1, 1)
+        region = m * shuffled + (1.0 - m) * region
+        return torch.cat([patch[:, :start], region, patch[:, end:]], dim=1)
+
+    def forward(self, x: torch.Tensor, cv_emb = None, shuffle_mask = None):
         patch = self.conv1(x)  # shape = [*, width, grid, grid]
         patch = patch.reshape(patch.shape[0], patch.shape[1], -1)  # [*, width, grid ** 2]
         patch = patch.permute(0, 2, 1)  # [*, grid ** 2, width]
+
+        if self.training and shuffle_mask is not None:
+            patch = self._shuffle_lower_patches(patch, shuffle_mask)
 
         # SCIEA acts on visual content only; positional encodings are added
         # afterwards, so every token keeps its original spatial position.

@@ -18,7 +18,7 @@ class PWC(BaseImageDataset):
     """
     dataset_dir = 'PWC_val' # 你的总文件夹名称
 
-    def __init__(self, root='', verbose=True, pid_begin=0, **kwargs):
+    def __init__(self, root='', verbose=True, pid_begin=0, load_train=True, **kwargs):
         super(PWC, self).__init__()
         
         # 定义数据集的根目录
@@ -33,7 +33,7 @@ class PWC(BaseImageDataset):
         self.pid_begin = pid_begin
 
         # 如果存在 train 文件夹则处理，不存在则置为空列表 (适应你目前只做测试的需求)
-        if osp.exists(self.train_dir):
+        if load_train and osp.exists(self.train_dir):
             train = self._process_dir(self.train_dir, relabel=True)
         else:
             train = []

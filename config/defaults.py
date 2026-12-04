@@ -120,6 +120,26 @@ _C.MODEL.SIBE_Q_TEXT = "a person's legs walking"
 _C.MODEL.SIBE_Q_CENTER = 0.24
 _C.MODEL.SIBE_Q_TEMP = 0.05
 
+# Factorized SIBE: separate state-only and domain-only anchors and gates.
+_C.MODEL.SIBE_FACTORIZED = False
+_C.MODEL.SIBE_STATE_WEIGHT = 1.0
+_C.MODEL.SIBE_DOMAIN_WEIGHT = 1.0
+_C.MODEL.SIBE_Q_DOMAIN = True
+_C.MODEL.SIBE_Q_DOMAIN_TEXT = 'a surveillance camera background'
+_C.MODEL.SIBE_Q_DOMAIN_CENTER = 0.24
+_C.MODEL.SIBE_Q_DOMAIN_TEMP = 0.05
+
+# Optional local patch permutation on high-state-evidence samples.
+_C.MODEL.SIBE_PATCH_SHUFFLE = False
+_C.MODEL.SIBE_SHUFFLE_Q_THRESHOLD = 0.55
+
+# Reliability-calibrated SIBE: region-level state evidence combined with the
+# per-region identity reliability R_r and state-sensitivity prior A_r.
+_C.MODEL.SIBE_RC = False
+_C.MODEL.SIBE_RC_RELIABILITY = ''
+_C.MODEL.SIBE_RC_MU = [0.0, 0.0, 0.0]
+_C.MODEL.SIBE_RC_TAU = [0.02, 0.02, 0.02]
+
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
 _C.MODEL.DIST_TRAIN = False

@@ -75,10 +75,14 @@ def do_train_stage2(cfg,
     if cfg.MODEL.SIBE:
         logger.info(
             "SIBE ON | lambda_sibe={} | temp={} | domain='{}' | use_q={} | "
-            "q_center={} | q_temp={}".format(
+            "q_center={} | q_temp={} | factorized={} | state_w={} | domain_w={} | "
+            "patch_shuffle={} | shuffle_th={}".format(
                 cfg.MODEL.SIBE_LOSS_WEIGHT, cfg.MODEL.SIBE_TEMP,
                 cfg.MODEL.SIBE_DOMAIN_TEXT, cfg.MODEL.SIBE_USE_Q,
-                cfg.MODEL.SIBE_Q_CENTER, cfg.MODEL.SIBE_Q_TEMP))
+                cfg.MODEL.SIBE_Q_CENTER, cfg.MODEL.SIBE_Q_TEMP,
+                cfg.MODEL.SIBE_FACTORIZED, cfg.MODEL.SIBE_STATE_WEIGHT,
+                cfg.MODEL.SIBE_DOMAIN_WEIGHT, cfg.MODEL.SIBE_PATCH_SHUFFLE,
+                cfg.MODEL.SIBE_SHUFFLE_Q_THRESHOLD))
 
     start_epoch = int(getattr(cfg.SOLVER.STAGE2, 'START_EPOCH', 1))
     if start_epoch > 1:
@@ -115,7 +119,7 @@ def do_train_stage2(cfg,
                 target_view = None
             if cfg.MODEL.PERTURB_STREAM:
                 with amp.autocast(enabled=True):
-                    score, feat, image_features, logits_id, logits_src, _ = model(
+                    score, feat, image_features, logits_id, logits_src, _, _ = model(
                         x=img, label=target, cam_label=target_cam,
                         view_label=target_view, perturb=False)
                     logits = logits_id
@@ -125,7 +129,7 @@ def do_train_stage2(cfg,
                 scaler.scale(loss).backward()
 
                 with amp.autocast(enabled=True):
-                    _, _, _, logits_perturb, _, _ = model(
+                    _, _, _, logits_perturb, _, _, _ = model(
                         x=img, label=target, cam_label=target_cam,
                         view_label=target_view, perturb=True)
                 kl_loss = perturb_kl_loss(logits_id, logits_perturb,
@@ -134,11 +138,11 @@ def do_train_stage2(cfg,
                 scaler.scale(cfg.MODEL.PERTURB_KL_WEIGHT * kl_loss).backward()
             else:
                 with amp.autocast(enabled=True):
-                    score, feat, image_features, logits_id, logits_src, sibe_weights = model(
+                    score, feat, image_features, logits_id, logits_src, logits_domain, sibe_weights = model(
                         x=img, label=target, cam_label=target_cam, view_label=target_view)
                     logits = logits_id
                     loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src,
-                                   None, sibe_weights)
+                                   None, sibe_weights, logits_domain)
                 scaler.scale(loss).backward()
 
             scaler.step(optimizer)
@@ -162,11 +166,13 @@ def do_train_stage2(cfg,
                     val = parts.get(key, None)
                     return 'n/a' if val is None else '{:.3f}'.format(val)
                 logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, "
-                            "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_sibe: {}, q: {}, L_kl: {}, Base Lr: {:.2e}"
+                            "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_sibe: {}, "
+                            "L_sibes: {}, L_sibed: {}, q: {}, qd: {}, L_kl: {}, Base Lr: {:.2e}"
                             .format(epoch, (n_iter + 1), len(train_loader_stage2),
                                     loss_meter.avg, acc_meter.avg,
                                     _fmt('id'), _fmt('triplet'), _fmt('i2t'), _fmt('scni'),
-                                    _fmt('sibe'), _fmt('sibe_q'), _fmt('perturb_kl'),
+                                    _fmt('sibe'), _fmt('sibe_state'), _fmt('sibe_domain'),
+                                    _fmt('sibe_q'), _fmt('sibe_qd'), _fmt('perturb_kl'),
                                     scheduler.get_lr()[0]))
 
         end_time = time.time()

@@ -30,7 +30,9 @@ def sibe_loss(logits_pure, logits_bias, weights, temp):
     if weights is None:
         return kl.mean()
     w = weights.detach().float()
-    return (kl * w).sum() / (w.sum() + 1e-6)
+    # Sample-wise weighted mean: a batch of low-q samples contributes less
+    # total SIBE pressure, as intended by the contamination gate.
+    return (kl * w).mean()
 
 
 def make_loss(cfg, num_classes):    # modified by gu
@@ -70,7 +72,7 @@ def make_loss(cfg, num_classes):    # modified by gu
 
     elif cfg.DATALOADER.SAMPLER == 'softmax_triplet':
         def loss_func(score, feat, target, target_cam, i2tscore=None, i2tscore_src=None,
-                      perturb_score=None, sibe_weights=None):
+                      perturb_score=None, sibe_weights=None, i2tscore_domain=None):
             # ``i2tscore``     : image-text logits with the ID-only anchor
             # ``i2tscore_src`` : image-text logits with the source-bias anchor
             if isinstance(score, list):
@@ -91,12 +93,30 @@ def make_loss(cfg, num_classes):    # modified by gu
                 loss = cfg.MODEL.I2T_LOSS_WEIGHT * I2TLOSS + loss
 
             SIBE_LOSS = None
+            SIBE_STATE_LOSS = None
+            SIBE_DOMAIN_LOSS = None
             SCNI_LOSS = None
+            q_state = None
+            q_domain = None
+            if isinstance(sibe_weights, tuple):
+                q_state = sibe_weights[0]
+                q_domain = sibe_weights[1] if len(sibe_weights) > 1 else None
+            else:
+                q_state = sibe_weights
             if i2tscore_src is not None:
                 if getattr(cfg.MODEL, 'SIBE', False):
-                    SIBE_LOSS = sibe_loss(i2tscore, i2tscore_src, sibe_weights,
-                                          cfg.MODEL.SIBE_TEMP)
-                    loss = cfg.MODEL.SIBE_LOSS_WEIGHT * SIBE_LOSS + loss
+                    if getattr(cfg.MODEL, 'SIBE_FACTORIZED', False) and i2tscore_domain is not None:
+                        SIBE_STATE_LOSS = sibe_loss(
+                            i2tscore, i2tscore_src, q_state, cfg.MODEL.SIBE_TEMP)
+                        SIBE_DOMAIN_LOSS = sibe_loss(
+                            i2tscore, i2tscore_domain, q_domain, cfg.MODEL.SIBE_TEMP)
+                        loss = (cfg.MODEL.SIBE_STATE_WEIGHT * SIBE_STATE_LOSS +
+                                cfg.MODEL.SIBE_DOMAIN_WEIGHT * SIBE_DOMAIN_LOSS + loss)
+                        SIBE_LOSS = SIBE_STATE_LOSS + SIBE_DOMAIN_LOSS
+                    else:
+                        SIBE_LOSS = sibe_loss(i2tscore, i2tscore_src, q_state,
+                                              cfg.MODEL.SIBE_TEMP)
+                        loss = cfg.MODEL.SIBE_LOSS_WEIGHT * SIBE_LOSS + loss
                 elif getattr(cfg.MODEL, 'SCNI', False):
                     SCNI_LOSS = _scni_loss(i2tscore, i2tscore_src)
                     loss = cfg.MODEL.SCNI_LOSS_WEIGHT * SCNI_LOSS + loss
@@ -125,7 +145,10 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'i2t': None if I2TLOSS is None else float(I2TLOSS.detach()),
                 'scni': None if SCNI_LOSS is None else float(SCNI_LOSS.detach()),
                 'sibe': None if SIBE_LOSS is None else float(SIBE_LOSS.detach()),
-                'sibe_q': None if sibe_weights is None else float(sibe_weights.detach().mean()),
+                'sibe_state': None if SIBE_STATE_LOSS is None else float(SIBE_STATE_LOSS.detach()),
+                'sibe_domain': None if SIBE_DOMAIN_LOSS is None else float(SIBE_DOMAIN_LOSS.detach()),
+                'sibe_q': None if q_state is None else float(q_state.detach().mean()),
+                'sibe_qd': None if q_domain is None else float(q_domain.detach().mean()),
                 'perturb_kl': None if PERTURB_KL_LOSS is None else float(PERTURB_KL_LOSS.detach()),
             }
 

@@ -129,10 +129,23 @@ class build_transformer(nn.Module):
         # Stage 2; ``cache_text_features`` fills them once before training.
         self.use_scni = bool(getattr(cfg.MODEL, 'SCNI', False))
         self.use_sibe = bool(getattr(cfg.MODEL, 'SIBE', False))
+        self.use_sibe_factorized = (self.use_sibe and
+                                    bool(getattr(cfg.MODEL, 'SIBE_FACTORIZED', False)))
         self.use_sibe_q = self.use_sibe and bool(getattr(cfg.MODEL, 'SIBE_USE_Q', False))
+        self.use_sibe_q_domain = (self.use_sibe_factorized and
+                                  bool(getattr(cfg.MODEL, 'SIBE_Q_DOMAIN', False)))
+        self.use_patch_shuffle = (self.use_sibe and
+                                  bool(getattr(cfg.MODEL, 'SIBE_PATCH_SHUFFLE', False)))
+        self.use_sibe_rc = (self.use_sibe_factorized and
+                            bool(getattr(cfg.MODEL, 'SIBE_RC', False)))
+        self.patch_shuffle_threshold = float(
+            getattr(cfg.MODEL, 'SIBE_SHUFFLE_Q_THRESHOLD', 0.55))
+        self.patch_shuffle_rows = (getattr(self.image_encoder, 'h_resolution', 1) // 2,
+                                   getattr(self.image_encoder, 'h_resolution', 1))
         self.sibe_q_split = [int(v) for v in cfg.MODEL.SCIES_REGION_SPLIT]
         self.register_buffer("text_features_id", torch.zeros(num_classes, self.in_planes_proj))
         self.register_buffer("text_features_src", torch.zeros(num_classes, self.in_planes_proj))
+        self.register_buffer("text_features_domain", torch.zeros(num_classes, self.in_planes_proj))
         self._text_features_ready = False
 
         if self.use_sibe_q:
@@ -150,6 +163,51 @@ class build_transformer(nn.Module):
             self.register_buffer("sibe_q_text", q_text.type(clip_model.dtype).detach())
             self.sibe_q_center = float(cfg.MODEL.SIBE_Q_CENTER)
             self.sibe_q_temp = float(cfg.MODEL.SIBE_Q_TEMP)
+        if self.use_sibe_q_domain:
+            with torch.no_grad():
+                qd_text = clip_model.encode_text(
+                    clip.tokenize(cfg.MODEL.SIBE_Q_DOMAIN_TEXT).cuda())
+            self.register_buffer("sibe_q_domain_text", qd_text.type(clip_model.dtype).detach())
+            self.sibe_q_domain_center = float(cfg.MODEL.SIBE_Q_DOMAIN_CENTER)
+            self.sibe_q_domain_temp = float(cfg.MODEL.SIBE_Q_DOMAIN_TEMP)
+
+        if self.use_sibe_rc:
+            if not self.use_sibe_q:
+                raise ValueError("MODEL.SIBE_RC requires MODEL.SIBE_USE_Q")
+            rel_path = cfg.MODEL.SIBE_RC_RELIABILITY
+            if not rel_path:
+                raise ValueError(
+                    "MODEL.SIBE_RC_RELIABILITY is empty; run "
+                    "tools/compute_region_reliability.py first")
+            ckpt = torch.load(rel_path, map_location='cpu')
+            reliability = ckpt['reliability'] if isinstance(ckpt, dict) else ckpt
+            reliability = torch.as_tensor(reliability, dtype=torch.float32).reshape(-1)
+            n_regions = len(self.sibe_q_split)
+            if reliability.numel() != n_regions:
+                raise ValueError(
+                    "SIBE_RC_RELIABILITY has {} regions, expected {}".format(
+                        reliability.numel(), n_regions))
+            sens = (cfg.MODEL.SCIES_WALK_SENS if cfg.MODEL.NATIVE_STATE == 'walk'
+                    else cfg.MODEL.SCIES_RIDE_SENS)
+            sens = torch.as_tensor(sens, dtype=torch.float32).reshape(-1)
+            mu = torch.as_tensor(cfg.MODEL.SIBE_RC_MU, dtype=torch.float32).reshape(-1)
+            tau = torch.as_tensor(cfg.MODEL.SIBE_RC_TAU, dtype=torch.float32).reshape(-1)
+            if sens.numel() != n_regions or mu.numel() != n_regions or tau.numel() != n_regions:
+                raise ValueError("SIBE_RC region arrays must have {} entries".format(n_regions))
+            self.register_buffer('sibe_rc_reliability', reliability, persistent=False)
+            self.register_buffer('sibe_rc_sens', sens, persistent=False)
+            self.register_buffer('sibe_rc_mu', mu, persistent=False)
+            self.register_buffer('sibe_rc_tau', tau, persistent=False)
+            self.sibe_rc_native = cfg.MODEL.NATIVE_STATE
+            with torch.no_grad():
+                w_text = clip_model.encode_text(
+                    clip.tokenize(cfg.MODEL.STATE_WALK_TEXT).cuda())
+                r_text = clip_model.encode_text(
+                    clip.tokenize(cfg.MODEL.STATE_RIDE_TEXT).cuda())
+            self.register_buffer('sibe_rc_walk_text',
+                                 w_text.type(clip_model.dtype).detach())
+            self.register_buffer('sibe_rc_ride_text',
+                                 r_text.type(clip_model.dtype).detach())
 
     def encode_text(self, label, mode='id'):
         """Text features for ``label`` under the ID-only or source-bias prompt."""
@@ -171,34 +229,75 @@ class build_transformer(nn.Module):
 
         with torch.cuda.amp.autocast(enabled=True):
             feats_id = encode_all('id')
-            if self.use_sibe:
+            if self.use_sibe_factorized:
+                feats_src = encode_all('source')
+                feats_domain = encode_all('domain')
+            elif self.use_sibe:
                 feats_src = encode_all('bias')
+                feats_domain = feats_id
             elif self.use_scni:
                 feats_src = encode_all('source')
+                feats_domain = feats_id
             else:
                 feats_src = feats_id
+                feats_domain = feats_id
         self.text_features_id = feats_id.float()
         self.text_features_src = feats_src.float()
+        self.text_features_domain = feats_domain.float()
         self._text_features_ready = True
         if was_training:
             self.train()
 
     @torch.no_grad()
     def _sibe_q(self, x):
-        """Per-sample lower-region state evidence from the frozen encoder."""
+        """Per-sample state and domain evidence from the frozen encoder."""
         q_enc = self.__dict__.get('_sibe_q_encoder', None)
         if q_enc is None:
-            return None
+            return None, None
         _, _, q_proj = q_enc(x)
         patch = q_proj[:, 1:].float()
         h, w = self.image_encoder.h_resolution, self.image_encoder.w_resolution
         grid = patch.reshape(patch.shape[0], h, w, patch.shape[-1])
-        lo, hi = self.sibe_q_split[-2], self.sibe_q_split[-1]
-        lower = grid[:, lo:hi].mean(dim=(1, 2))
-        lower = nn.functional.normalize(lower, dim=-1)
-        probe = nn.functional.normalize(self.sibe_q_text.float().reshape(-1), dim=-1)
-        cos = (lower * probe).sum(dim=-1)
-        return torch.sigmoid((cos - self.sibe_q_center) / self.sibe_q_temp)
+
+        if self.use_sibe_rc:
+            if self.sibe_rc_native == 'walk':
+                native_t, other_t = self.sibe_rc_walk_text, self.sibe_rc_ride_text
+            else:
+                native_t, other_t = self.sibe_rc_ride_text, self.sibe_rc_walk_text
+            native_t = nn.functional.normalize(native_t.float().reshape(-1), dim=-1)
+            other_t = nn.functional.normalize(other_t.float().reshape(-1), dim=-1)
+            rel = self.sibe_rc_reliability.float()
+            sens = self.sibe_rc_sens.float()
+            mu = self.sibe_rc_mu.float()
+            tau = self.sibe_rc_tau.float()
+            q_regions = []
+            start = 0
+            for r, end in enumerate(self.sibe_q_split):
+                v = nn.functional.normalize(
+                    grid[:, start:end].mean(dim=(1, 2)), dim=-1)
+                diff = (v * native_t).sum(-1) - (v * other_t).sum(-1)
+                q_regions.append(torch.sigmoid((diff - mu[r]) / tau[r]))
+                start = end
+            q_regions = torch.stack(q_regions, dim=1)
+            region_w = sens * (1.0 - rel)
+            q_state = (q_regions * region_w).sum(1) / region_w.sum().clamp_min(1e-6)
+        else:
+            lo, hi = self.sibe_q_split[-2], self.sibe_q_split[-1]
+            lower = grid[:, lo:hi].mean(dim=(1, 2))
+            lower = nn.functional.normalize(lower, dim=-1)
+            probe = nn.functional.normalize(self.sibe_q_text.float().reshape(-1), dim=-1)
+            cos = (lower * probe).sum(dim=-1)
+            q_state = torch.sigmoid((cos - self.sibe_q_center) / self.sibe_q_temp)
+
+        q_domain = None
+        if self.use_sibe_q_domain:
+            global_feat = nn.functional.normalize(q_proj[:, 0].float(), dim=-1)
+            probe_d = nn.functional.normalize(
+                self.sibe_q_domain_text.float().reshape(-1), dim=-1)
+            cos_d = (global_feat * probe_d).sum(dim=-1)
+            q_domain = torch.sigmoid(
+                (cos_d - self.sibe_q_domain_center) / self.sibe_q_domain_temp)
+        return q_state, q_domain
 
     def forward(self, x=None, label=None, get_image=False, get_text=False,
                 cam_label=None, view_label=None, perturb=None):
@@ -231,6 +330,16 @@ class build_transformer(nn.Module):
                 self.bottleneck.train()
                 self.bottleneck_proj.train()
 
+        # q is computed from the frozen encoder before the student forward, so
+        # it can also gate the optional local patch permutation.
+        sibe_weights = None
+        shuffle_mask = None
+        if self.use_sibe_q:
+            q_state, q_domain = self._sibe_q(x)
+            sibe_weights = (q_state, q_domain)
+            if self.use_patch_shuffle and self.training and q_state is not None:
+                shuffle_mask = (q_state > self.patch_shuffle_threshold).float()
+
         if self.model_name == 'RN50':
             image_features_last, image_features, image_features_proj = self.image_encoder(x)
             img_feature_last = nn.functional.avg_pool2d(
@@ -248,7 +357,7 @@ class build_transformer(nn.Module):
                 cv_embed = self.sie_coe * self.cv_embed[view_label]
             else:
                 cv_embed = None
-            image_features_last, image_features, image_features_proj = self.image_encoder(x, cv_embed)
+            image_features_last, image_features, image_features_proj = self.image_encoder(x, cv_embed, shuffle_mask)
             img_feature_last = image_features_last[:, 0]
             img_feature = image_features[:, 0]
             img_feature_proj = image_features_proj[:, 0]
@@ -273,11 +382,15 @@ class build_transformer(nn.Module):
                 tf_src = self.text_features_src.to(img_feature_proj.dtype)
                 logits_src = img_feature_proj @ tf_src.t()
 
-            sibe_weights = self._sibe_q(x) if self.use_sibe_q else None
+            logits_domain = None
+            if self.use_sibe_factorized:
+                tf_domain = self.text_features_domain.to(img_feature_proj.dtype)
+                logits_domain = img_feature_proj @ tf_domain.t()
 
             return ([cls_score, cls_score_proj],
                     [img_feature_last, img_feature, img_feature_proj],
-                    img_feature_proj, logits_id, logits_src, sibe_weights)
+                    img_feature_proj, logits_id, logits_src, logits_domain,
+                    sibe_weights)
 
         if self.neck_feat == 'after':
             return torch.cat([feat, feat_proj], dim=1)
@@ -415,15 +528,22 @@ class PromptLearner(nn.Module):
         head_start = n_ctx + 1 + n_cls_ctx          # 9  -> "person"
         tail_start = head_start + 1                 # 10 -> "."
         tail_len_src = self.context_length - (tail_start + self.n_state)
+        tail_len_domain = self.context_length - (tail_start + self.n_domain)
         tail_len_bias = self.context_length - (tail_start + self.n_state + self.n_domain)
         self.register_buffer("token_suffix_head", embedding[:, head_start:head_start + 1, :])
         self.register_buffer("token_suffix_tail", embedding[:, tail_start:tail_start + tail_len_src, :])
+        self.register_buffer("token_suffix_tail_domain",
+                             embedding[:, tail_start:tail_start + tail_len_domain, :])
         self.register_buffer("token_suffix_tail_bias", embedding[:, tail_start:tail_start + tail_len_bias, :])
 
         dummy_src = tokenized_prompts.new_full((1, self.n_state), 1)
         tokenized_prompts_src = torch.cat(
             [tokenized_prompts[:, :tail_start], dummy_src,
              tokenized_prompts[:, tail_start:tail_start + tail_len_src]], dim=1)
+        dummy_domain = tokenized_prompts.new_full((1, self.n_domain), 1)
+        tokenized_prompts_domain = torch.cat(
+            [tokenized_prompts[:, :tail_start], dummy_domain,
+             tokenized_prompts[:, tail_start:tail_start + tail_len_domain]], dim=1)
         dummy_bias = tokenized_prompts.new_full((1, self.n_state + self.n_domain), 1)
         tokenized_prompts_bias = torch.cat(
             [tokenized_prompts[:, :tail_start], dummy_bias,
@@ -431,26 +551,32 @@ class PromptLearner(nn.Module):
 
         self.tokenized_prompts_id = tokenized_prompts
         self.tokenized_prompts_src = tokenized_prompts_src
+        self.tokenized_prompts_domain = tokenized_prompts_domain
         self.tokenized_prompts_bias = tokenized_prompts_bias
         self.eot_idx = tail_start + self.n_state + 1
+        self.eot_idx_domain = tail_start + self.n_domain + 1
         self.eot_idx_bias = tail_start + self.n_state + self.n_domain + 1
 
         assert tokenized_prompts.shape[1] == self.context_length
         assert tokenized_prompts_src.shape[1] == self.context_length
+        assert tokenized_prompts_domain.shape[1] == self.context_length
         assert tokenized_prompts_bias.shape[1] == self.context_length
         assert int(tokenized_prompts_src.argmax(dim=-1)[0].item()) == self.eot_idx
+        assert int(tokenized_prompts_domain.argmax(dim=-1)[0].item()) == self.eot_idx_domain
         assert int(tokenized_prompts_bias.argmax(dim=-1)[0].item()) == self.eot_idx_bias
 
     def get_tokenized(self, mode):
         if mode == 'bias' and self.use_sibe:
             return self.tokenized_prompts_bias
+        if mode == 'domain' and self.use_state:
+            return self.tokenized_prompts_domain
         if mode == 'source' and self.use_state:
             return self.tokenized_prompts_src
         return self.tokenized_prompts_id
 
     def forward(self, label, mode='id'):
-        """Build prompts for the ID-only, source or bias text condition."""
-        if mode not in ('id', 'source', 'bias'):
+        """Build prompts for the ID-only, state, domain or bias condition."""
+        if mode not in ('id', 'source', 'domain', 'bias'):
             raise ValueError("Unknown prompt mode {!r}".format(mode))
         if mode == 'bias' and not self.use_sibe:
             raise ValueError("bias prompt requires MODEL.SIBE=True")
@@ -462,6 +588,15 @@ class PromptLearner(nn.Module):
         if mode == 'id' or not self.use_state:
             suffix = self.token_suffix.expand(b, -1, -1)
             return torch.cat([prefix, cls_ctx, suffix], dim=1)
+
+        if mode == 'domain':
+            return torch.cat([
+                prefix,
+                cls_ctx,
+                self.token_suffix_head.expand(b, -1, -1),      # "person"
+                self.domain_tokens.expand(b, -1, -1),          # fixed domain words
+                self.token_suffix_tail_domain.expand(b, -1, -1),
+            ], dim=1)
 
         state = self.state_walk if self.native_state == 'walk' else self.state_ride
         if mode == 'bias':
