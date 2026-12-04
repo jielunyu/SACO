@@ -92,6 +92,7 @@ def main():
                             shuffle=False, num_workers=args.num_workers,
                             collate_fn=dl.val_collate_fn)
         evaluator = R1_mAP_eval(len(query), max_rank=50, feat_norm=cfg.TEST.FEAT_NORM)
+        evaluator.reset()
         with torch.no_grad():
             for img, pid, camid, camids, viewid, path in loader:
                 feat = model(img.cuda(), cam_label=None, view_label=None)

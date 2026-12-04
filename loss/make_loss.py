@@ -72,7 +72,8 @@ def make_loss(cfg, num_classes):    # modified by gu
 
     elif cfg.DATALOADER.SAMPLER == 'softmax_triplet':
         def loss_func(score, feat, target, target_cam, i2tscore=None, i2tscore_src=None,
-                      perturb_score=None, sibe_weights=None, i2tscore_domain=None):
+                      perturb_score=None, sibe_weights=None, i2tscore_domain=None,
+                      region_logits=None):
             # ``i2tscore``     : image-text logits with the ID-only anchor
             # ``i2tscore_src`` : image-text logits with the source-bias anchor
             if isinstance(score, list):
@@ -121,6 +122,34 @@ def make_loss(cfg, num_classes):    # modified by gu
                     SCNI_LOSS = _scni_loss(i2tscore, i2tscore_src)
                     loss = cfg.MODEL.SCNI_LOSS_WEIGHT * SCNI_LOSS + loss
 
+            SIBE_REGION_LOSS = None
+            SIBE_REGION_STATE = None
+            SIBE_REGION_DOMAIN = None
+            if region_logits is not None and getattr(cfg.MODEL, 'SIBE_REGION_LOSS', False):
+                lid_r, lsrc_r, ldom_r, region_w = region_logits
+                temp = float(cfg.MODEL.SIBE_TEMP)
+                if temp <= 0:
+                    raise ValueError("MODEL.SIBE_TEMP must be > 0, got {}".format(temp))
+                p_id = F.softmax(lid_r.detach().float() / temp, dim=-1)
+                kl_s = F.kl_div(F.log_softmax(lsrc_r.float() / temp, dim=-1),
+                                p_id, reduction='none').sum(dim=-1)
+                w_s = region_w.view(1, -1).float()
+                if q_state is not None:
+                    w_s = w_s * q_state.detach().float().unsqueeze(1)
+                SIBE_REGION_STATE = ((kl_s * w_s).mean() /
+                                     region_w.float().mean().clamp_min(1e-6))
+                SIBE_REGION_LOSS = SIBE_REGION_STATE
+                if ldom_r is not None:
+                    kl_d = F.kl_div(F.log_softmax(ldom_r.float() / temp, dim=-1),
+                                    p_id, reduction='none').sum(dim=-1)
+                    w_d = region_w.view(1, -1).float()
+                    if q_domain is not None:
+                        w_d = w_d * q_domain.detach().float().unsqueeze(1)
+                    SIBE_REGION_DOMAIN = ((kl_d * w_d).mean() /
+                                          region_w.float().mean().clamp_min(1e-6))
+                    SIBE_REGION_LOSS = SIBE_REGION_LOSS + SIBE_REGION_DOMAIN
+                loss = cfg.MODEL.SIBE_REGION_WEIGHT * SIBE_REGION_LOSS + loss
+
             PERTURB_KL_LOSS = None
             if perturb_score is not None:
                 temp = float(getattr(cfg.MODEL, 'PERTURB_KL_TEMP', 1.0))
@@ -149,6 +178,9 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'sibe_domain': None if SIBE_DOMAIN_LOSS is None else float(SIBE_DOMAIN_LOSS.detach()),
                 'sibe_q': None if q_state is None else float(q_state.detach().mean()),
                 'sibe_qd': None if q_domain is None else float(q_domain.detach().mean()),
+                'sibe_region': None if SIBE_REGION_LOSS is None else float(SIBE_REGION_LOSS.detach()),
+                'sibe_region_state': None if SIBE_REGION_STATE is None else float(SIBE_REGION_STATE.detach()),
+                'sibe_region_domain': None if SIBE_REGION_DOMAIN is None else float(SIBE_REGION_DOMAIN.detach()),
                 'perturb_kl': None if PERTURB_KL_LOSS is None else float(PERTURB_KL_LOSS.detach()),
             }
 

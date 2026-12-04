@@ -138,6 +138,8 @@ class build_transformer(nn.Module):
                                   bool(getattr(cfg.MODEL, 'SIBE_PATCH_SHUFFLE', False)))
         self.use_sibe_rc = (self.use_sibe_factorized and
                             bool(getattr(cfg.MODEL, 'SIBE_RC', False)))
+        self.use_sibe_region_loss = (self.use_sibe_factorized and
+                                     bool(getattr(cfg.MODEL, 'SIBE_REGION_LOSS', False)))
         self.patch_shuffle_threshold = float(
             getattr(cfg.MODEL, 'SIBE_SHUFFLE_Q_THRESHOLD', 0.55))
         self.patch_shuffle_rows = (getattr(self.image_encoder, 'h_resolution', 1) // 2,
@@ -183,6 +185,17 @@ class build_transformer(nn.Module):
             reliability = ckpt['reliability'] if isinstance(ckpt, dict) else ckpt
             reliability = torch.as_tensor(reliability, dtype=torch.float32).reshape(-1)
             n_regions = len(self.sibe_q_split)
+            if isinstance(ckpt, dict):
+                saved_split = ckpt.get('region_split')
+                if saved_split is not None and [int(v) for v in saved_split] != list(self.sibe_q_split):
+                    raise ValueError(
+                        "SIBE_RC_RELIABILITY region_split {} does not match {}".format(
+                            saved_split, self.sibe_q_split))
+                saved_dim = ckpt.get('feat_dim')
+                if saved_dim is not None and int(saved_dim) != self.in_planes_proj:
+                    raise ValueError(
+                        "SIBE_RC_RELIABILITY feat_dim {} does not match {}".format(
+                            saved_dim, self.in_planes_proj))
             if reliability.numel() != n_regions:
                 raise ValueError(
                     "SIBE_RC_RELIABILITY has {} regions, expected {}".format(
@@ -253,11 +266,12 @@ class build_transformer(nn.Module):
         """Per-sample state and domain evidence from the frozen encoder."""
         q_enc = self.__dict__.get('_sibe_q_encoder', None)
         if q_enc is None:
-            return None, None
+            return None, None, None
         _, _, q_proj = q_enc(x)
         patch = q_proj[:, 1:].float()
         h, w = self.image_encoder.h_resolution, self.image_encoder.w_resolution
         grid = patch.reshape(patch.shape[0], h, w, patch.shape[-1])
+        q_regions = None
 
         if self.use_sibe_rc:
             if self.sibe_rc_native == 'walk':
@@ -297,7 +311,7 @@ class build_transformer(nn.Module):
             cos_d = (global_feat * probe_d).sum(dim=-1)
             q_domain = torch.sigmoid(
                 (cos_d - self.sibe_q_domain_center) / self.sibe_q_domain_temp)
-        return q_state, q_domain
+        return q_state, q_domain, q_regions
 
     def forward(self, x=None, label=None, get_image=False, get_text=False,
                 cam_label=None, view_label=None, perturb=None):
@@ -334,9 +348,9 @@ class build_transformer(nn.Module):
         # it can also gate the optional local patch permutation.
         sibe_weights = None
         shuffle_mask = None
-        if self.use_sibe_q:
-            q_state, q_domain = self._sibe_q(x)
-            sibe_weights = (q_state, q_domain)
+        if self.training and self.use_sibe_q:
+            q_state, q_domain, q_regions = self._sibe_q(x)
+            sibe_weights = (q_state, q_domain, q_regions)
             if self.use_patch_shuffle and self.training and q_state is not None:
                 shuffle_mask = (q_state > self.patch_shuffle_threshold).float()
 
@@ -387,10 +401,35 @@ class build_transformer(nn.Module):
                 tf_domain = self.text_features_domain.to(img_feature_proj.dtype)
                 logits_domain = img_feature_proj @ tf_domain.t()
 
+            region_logits = None
+            if self.use_sibe_region_loss:
+                patch = image_features_proj[:, 1:]
+                h, w = self.image_encoder.h_resolution, self.image_encoder.w_resolution
+                grid = patch.reshape(patch.shape[0], h, w, patch.shape[-1])
+                feats = []
+                start = 0
+                for end in self.sibe_q_split:
+                    feats.append(grid[:, start:end].mean(dim=(1, 2)))
+                    start = end
+                feats = torch.stack(feats, dim=1)
+                tf_id = self.text_features_id.to(feats.dtype)
+                tf_src = self.text_features_src.to(feats.dtype)
+                lid_r = torch.einsum('brd,cd->brc', feats, tf_id)
+                lsrc_r = torch.einsum('brd,cd->brc', feats, tf_src)
+                ldom_r = None
+                if self.use_sibe_factorized:
+                    tf_dom = self.text_features_domain.to(feats.dtype)
+                    ldom_r = torch.einsum('brd,cd->brc', feats, tf_dom)
+                if self.use_sibe_rc:
+                    region_w = self.sibe_rc_sens * (1.0 - self.sibe_rc_reliability)
+                else:
+                    region_w = torch.ones(len(self.sibe_q_split), device=feats.device)
+                region_logits = (lid_r, lsrc_r, ldom_r, region_w)
+
             return ([cls_score, cls_score_proj],
                     [img_feature_last, img_feature, img_feature_proj],
                     img_feature_proj, logits_id, logits_src, logits_domain,
-                    sibe_weights)
+                    sibe_weights, region_logits)
 
         if self.neck_feat == 'after':
             return torch.cat([feat, feat_proj], dim=1)

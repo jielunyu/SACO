@@ -62,7 +62,7 @@ def main():
     if split[-1] != h_res:
         raise ValueError("SCIES_REGION_SPLIT must end at h_resolution={}, got {}".format(h_res, split))
     n_regions = len(split)
-    dim = encoder.conv1.out_channels
+    dim = encoder.proj.shape[1]  # projected feature dimension (xproj)
 
     sum_f = torch.zeros(num_classes, n_regions, dim, device='cuda')
     sum_sq = torch.zeros_like(sum_f)
@@ -73,8 +73,8 @@ def main():
             img = img.cuda()
             vid = vid.cuda()
             with torch.cuda.amp.autocast(enabled=True):
-                _, x12, _ = encoder(img)
-            patch = x12[:, 1:].float()                     # CLS is excluded
+                _, _, xproj = encoder(img)
+            patch = xproj[:, 1:].float()                   # CLS is excluded
             if patch.shape[1] != h_res * w_res:
                 raise ValueError("expected {} patch tokens, got {}".format(
                     h_res * w_res, patch.shape[1]))
@@ -114,6 +114,8 @@ def main():
         'region_split': split,
         'num_images': num_images,
         'weight': args.weight,
+        'feat_space': 'xproj',
+        'feat_dim': int(dim),
     }, args.output)
 
     print('region split : {}'.format(split))

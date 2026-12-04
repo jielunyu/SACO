@@ -139,6 +139,9 @@ _C.MODEL.SIBE_RC = False
 _C.MODEL.SIBE_RC_RELIABILITY = ''
 _C.MODEL.SIBE_RC_MU = [0.0, 0.0, 0.0]
 _C.MODEL.SIBE_RC_TAU = [0.02, 0.02, 0.02]
+# Region-wise semantic invariance: per-region I2T KL, not only a global CLS KL.
+_C.MODEL.SIBE_REGION_LOSS = False
+_C.MODEL.SIBE_REGION_WEIGHT = 1.0
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
