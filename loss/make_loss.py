@@ -232,8 +232,19 @@ def make_loss(cfg, num_classes):    # modified by gu
             AIEL_RC_DOMAIN = None
             AIEL_DIV = None
             AIEL_Q = None
+            AIEL_NULL = None
+            AIEL_RID = None
+            AIEL_RID_PARTS = None
+            AIEL_Q_STD = None
+            AIEL_ALIGN = None
             if aiel is not None and getattr(cfg.MODEL, 'AIEL', False):
-                lid_k, lsrc_k, ldom_k, q_k, rel_k, attn_k = aiel
+                if len(aiel) >= 10:
+                    (lid_k, lsrc_k, ldom_k, q_k, rel_k, attn_k,
+                     slots_norm, walk_probe, ride_probe, rid_logits) = aiel[:10]
+                else:
+                    lid_k, lsrc_k, ldom_k, q_k, rel_k, attn_k = aiel[:6]
+                    slots_norm = walk_probe = ride_probe = rid_logits = None
+                z_global = aiel[11] if len(aiel) >= 12 else None
                 temp_a = float(getattr(cfg.MODEL, 'SIBE_TEMP', 1.0))
                 if temp_a <= 0:
                     raise ValueError("MODEL.SIBE_TEMP must be > 0, got {}".format(temp_a))
@@ -274,6 +285,50 @@ def make_loss(cfg, num_classes):    # modified by gu
                         sim.shape[0] * n_q * max(n_q - 1, 1))
                     loss = cfg.MODEL.AIEL_DIVERSITY_WEIGHT * AIEL_DIV + loss
 
+                # Semantic null-space projection on the pure state probes:
+                # cos^2(R_k, T_walk) + cos^2(R_k, T_ride), weighted by q_k.
+                # This path is differentiable through R_k (q_k is detached),
+                # so the gradient reaches the query cross-attention.
+                null_weight = float(getattr(cfg.MODEL, 'AIEL_NULL_WEIGHT', 0.0))
+                if (null_weight > 0 and slots_norm is not None and
+                        walk_probe is not None and ride_probe is not None):
+                    cos_w = (slots_norm * walk_probe).sum(dim=-1)
+                    cos_r = (slots_norm * ride_probe).sum(dim=-1)
+                    if q_k is not None:
+                        w_null = q_k.detach().float()
+                    else:
+                        w_null = torch.ones_like(cos_w)
+                    w_null = w_null / w_null.mean().clamp_min(1e-6)
+                    AIEL_NULL = (w_null * (cos_w.pow(2) + cos_r.pow(2))).mean()
+                    loss = null_weight * AIEL_NULL + loss
+
+                # Lightweight per-query identity supervision.
+                rid_weight = float(getattr(cfg.MODEL, 'AIEL_REGION_ID_WEIGHT', 0.0))
+                if rid_weight > 0 and rid_logits is not None:
+                    n_b, n_k, n_c = rid_logits.shape
+                    target_k = target.view(-1, 1).expand(-1, n_k).reshape(-1)
+                    logp = F.log_softmax(rid_logits.float(), dim=-1).reshape(
+                        n_b * n_k, n_c)
+                    nll = -logp.gather(
+                        -1, target_k.unsqueeze(-1)).squeeze(-1)
+                    if cfg.MODEL.IF_LABELSMOOTH == 'on':
+                        ce_k = 0.9 * nll - 0.1 * logp.mean(dim=-1)
+                    else:
+                        ce_k = nll
+                    AIEL_RID = ce_k.mean()
+                    AIEL_RID_PARTS = ce_k.view(n_b, n_k).mean(dim=0).detach()
+                    loss = rid_weight * AIEL_RID + loss
+
+                if q_k is not None:
+                    AIEL_Q_STD = q_k.detach().std(dim=1).mean()
+
+                align_weight = float(getattr(cfg.MODEL, 'AIEL_ALIGN_WEIGHT', 0.0))
+                if (align_weight > 0 and slots_norm is not None and
+                        z_global is not None):
+                    cos_align = (slots_norm * z_global.unsqueeze(1)).sum(dim=-1)
+                    AIEL_ALIGN = (1.0 - cos_align).mean()
+                    loss = align_weight * AIEL_ALIGN + loss
+
             PERTURB_KL_LOSS = None
             if perturb_score is not None:
                 temp = float(getattr(cfg.MODEL, 'PERTURB_KL_TEMP', 1.0))
@@ -310,7 +365,14 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'aiel_rc': None if AIEL_RC is None else float(AIEL_RC.detach()),
                 'aiel_rc_domain': None if AIEL_RC_DOMAIN is None else float(AIEL_RC_DOMAIN.detach()),
                 'aiel_div': None if AIEL_DIV is None else float(AIEL_DIV.detach()),
+                'aiel_null': None if AIEL_NULL is None else float(AIEL_NULL.detach()),
+                'aiel_rid': None if AIEL_RID is None else float(AIEL_RID.detach()),
+                'aiel_q_std': None if AIEL_Q_STD is None else float(AIEL_Q_STD),
+                'aiel_align': None if AIEL_ALIGN is None else float(AIEL_ALIGN.detach()),
             }
+            if AIEL_RID_PARTS is not None:
+                for k, val in enumerate(AIEL_RID_PARTS.tolist()):
+                    loss_func.last_losses['aiel_rid_k{}'.format(k)] = val
             if AIEL_Q is not None:
                 for k, val in enumerate(AIEL_Q.tolist()):
                     loss_func.last_losses['aiel_q_k{}'.format(k)] = val

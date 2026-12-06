@@ -52,6 +52,12 @@ def do_train_stage2(cfg,
     # source-bias) text anchors once before the epoch loop.
     core_model = model.module if hasattr(model, 'module') else model
     core_model.cache_text_features()
+    if cfg.MODEL.AIEL and getattr(cfg.MODEL, 'AIEL_DATA_INIT', False):
+        core_model.init_aiel_queries_from_loader(
+            train_loader_stage2, device,
+            int(getattr(cfg.MODEL, 'AIEL_DATA_INIT_BATCHES', 4)))
+        logger.info("AIEL queries initialised from {} training batches".format(
+            int(getattr(cfg.MODEL, 'AIEL_DATA_INIT_BATCHES', 4))))
     if cfg.MODEL.SCNI:
         logger.info(
             "SCNI ON | native={} | source text='{}' | lambda_scni={} | temp={}".format(
@@ -180,7 +186,8 @@ def do_train_stage2(cfg,
                             "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_sibe: {}, "
                             "L_sibes: {}, L_sibed: {}, L_reg: {}, "
                             "L_reg_r: {}/{}/{}, L_regid: {}, id_r: {}/{}/{}, "
-                            "L_aiel: {}, L_adiv: {}, q_k: {}/{}/{}/{}, "
+                            "L_aiel: {}, L_adiv: {}, L_anull: {}, L_aalign: {}, L_arid: {}, q_std: {}, "
+                            "q_k: {}/{}/{}/{}, "
                             "q: {}, q_r: {}/{}/{}, qd: {}, "
                             "L_kl: {}, Base Lr: {:.2e}"
                             .format(epoch, (n_iter + 1), len(train_loader_stage2),
@@ -192,6 +199,8 @@ def do_train_stage2(cfg,
                                     _fmt('sibe_region_id'),
                                     _fmt('sibe_id_r0'), _fmt('sibe_id_r1'), _fmt('sibe_id_r2'),
                                     _fmt('aiel_rc'), _fmt('aiel_div'),
+                                    _fmt('aiel_null'), _fmt('aiel_align'),
+                                    _fmt('aiel_rid'), _fmt('aiel_q_std'),
                                     _fmt('aiel_q_k0'), _fmt('aiel_q_k1'),
                                     _fmt('aiel_q_k2'), _fmt('aiel_q_k3'),
                                     _fmt('sibe_q'),

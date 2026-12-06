@@ -47,6 +47,59 @@ class TextEncoder(nn.Module):
         return x
 
 
+class AielAttention(nn.Module):
+    """Multi-head cross-attention with a learnable spatial-prior bias.
+
+    The final ViT patch tokens are heavily context-mixed, so plain
+    cross-attention from K queries collapses to the same near-uniform map.
+    A per-query, per-patch bias initialised as horizontal bands breaks that
+    symmetry and remains learnable.
+    """
+
+    def __init__(self, dim, num_heads, num_queries, num_patches,
+                 h_resolution, w_resolution):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError("dim must be divisible by num_heads")
+        self.dim = dim
+        self.num_heads = num_heads
+        self.num_queries = num_queries
+        self.head_dim = dim // num_heads
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
+        self.out_proj = nn.Linear(dim, dim)
+        for layer in (self.q_proj, self.k_proj, self.v_proj, self.out_proj):
+            nn.init.xavier_uniform_(layer.weight)
+            nn.init.constant_(layer.bias, 0.0)
+        bias = torch.zeros(num_queries, num_patches)
+        band = h_resolution // num_queries
+        if band * num_queries != h_resolution:
+            raise ValueError("h_resolution must be divisible by K for the band prior")
+        for k in range(num_queries):
+            rows = torch.arange(k * band, (k + 1) * band)
+            cols = torch.arange(w_resolution)
+            idx = (rows[:, None] * w_resolution + cols[None, :]).reshape(-1)
+            bias[k, idx] = 2.0
+        self.pos_bias = nn.Parameter(bias)
+
+    def forward(self, queries, patch):
+        b, n, _ = patch.shape
+        q = self.q_proj(queries).view(
+            b, self.num_queries, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(patch).view(
+            b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(patch).view(
+            b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-1, -2)) / (self.head_dim ** 0.5)
+        scores = scores + self.pos_bias.view(
+            1, 1, self.num_queries, n).to(scores.dtype)
+        attn = torch.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v)
+        out = out.transpose(1, 2).reshape(b, self.num_queries, self.dim)
+        return self.out_proj(out), attn.mean(dim=1)
+
+
 class build_transformer(nn.Module):
     def __init__(self, num_classes, camera_num, view_num, cfg):
         super(build_transformer, self).__init__()
@@ -163,8 +216,10 @@ class build_transformer(nn.Module):
             self.aiel_num_queries = k_queries
             self.aiel_queries = nn.Parameter(torch.empty(k_queries, self.in_planes))
             trunc_normal_(self.aiel_queries, std=0.02)
-            self.aiel_attn = nn.MultiheadAttention(
-                self.in_planes, n_heads, batch_first=True)
+            self.aiel_attn = AielAttention(
+                self.in_planes, n_heads, k_queries,
+                self.h_resolution * self.w_resolution,
+                self.h_resolution, self.w_resolution)
             self.aiel_norm1 = nn.LayerNorm(self.in_planes)
             self.aiel_norm2 = nn.LayerNorm(self.in_planes)
             self.aiel_ffn = nn.Sequential(
@@ -198,6 +253,46 @@ class build_transformer(nn.Module):
                 self.classifier_aiel = nn.Linear(
                     self.in_planes_proj, num_classes, bias=False)
                 self.classifier_aiel.apply(weights_init_classifier)
+
+            # Pure state probes without the identity prompt, used by the
+            # semantic null-space projection.
+            self.aiel_null_weight = float(getattr(cfg.MODEL, 'AIEL_NULL_WEIGHT', 0.0))
+            if self.aiel_null_weight > 0:
+                with torch.no_grad():
+                    walk_ids = clip.tokenize(cfg.MODEL.AIEL_NULL_WALK_TEXT).cuda()
+                    ride_ids = clip.tokenize(cfg.MODEL.AIEL_NULL_RIDE_TEXT).cuda()
+                    walk_feat = clip_model.encode_text(walk_ids)
+                    ride_feat = clip_model.encode_text(ride_ids)
+                self.register_buffer(
+                    'aiel_walk_probe', walk_feat.float().detach(), persistent=False)
+                self.register_buffer(
+                    'aiel_ride_probe', ride_feat.float().detach(), persistent=False)
+
+            # Spatial prior initialisation: query k starts as the mean
+            # positional embedding of its horizontal band.
+            self.aiel_pos_init = bool(getattr(cfg.MODEL, 'AIEL_POS_INIT', False))
+            if self.aiel_pos_init:
+                if self.h_resolution % k_queries != 0:
+                    raise ValueError(
+                        "AIEL_POS_INIT requires h_resolution {} divisible by K={}".format(
+                            self.h_resolution, k_queries))
+                with torch.no_grad():
+                    pos = self.image_encoder.positional_embedding
+                    patch_pos = pos[1:].reshape(
+                        self.h_resolution, self.w_resolution, -1)
+                    bands = torch.chunk(patch_pos, k_queries, dim=0)
+                    prior = torch.stack([b.mean(dim=(0, 1)) for b in bands])
+                    prior = prior + 0.02 * torch.randn_like(prior)
+                    self.aiel_queries.data.copy_(prior)
+
+            self.aiel_region_id_weight = float(
+                getattr(cfg.MODEL, 'AIEL_REGION_ID_WEIGHT', 0.0))
+            if self.aiel_region_id_weight > 0:
+                self.aiel_region_classifiers = nn.ModuleList([
+                    nn.Linear(self.in_planes_proj, num_classes, bias=False)
+                    for _ in range(k_queries)])
+                for clf in self.aiel_region_classifiers:
+                    clf.apply(weights_init_classifier)
 
         self.sibe_q_split = [int(v) for v in cfg.MODEL.SCIES_REGION_SPLIT]
         region_domain_sens = torch.as_tensor(
@@ -320,12 +415,44 @@ class build_transformer(nn.Module):
         patch = image_features[:, 1:]
         queries = self.aiel_queries.to(patch.dtype).unsqueeze(0).expand(
             patch.shape[0], -1, -1)
-        attn_out, attn_w = self.aiel_attn(
-            queries, patch, patch, need_weights=True)
+        attn_out, attn_w = self.aiel_attn(queries, patch)
         hidden = self.aiel_norm1(queries + attn_out)
         hidden = self.aiel_norm2(hidden + self.aiel_ffn(hidden))
         region_proj = hidden @ self.image_encoder.proj.to(hidden.dtype)
         return hidden, region_proj, attn_w
+
+    @torch.no_grad()
+    def init_aiel_queries_from_loader(self, loader, device, n_batches=4):
+        """Initialise each query from the mean patch feature of its band.
+
+        i.i.d. or positional initialisation leaves the softmax attention
+        nearly uniform, so all queries extract the same global average.
+        Using real patch statistics breaks that symmetry from step 1.
+        """
+        if not self.use_aiel or n_batches <= 0:
+            return
+        was_training = self.training
+        self.image_encoder.eval()
+        sums = None
+        count = 0
+        for step, batch in enumerate(loader):
+            if step >= n_batches:
+                break
+            img = batch[0].to(device)
+            _, features, _ = self.image_encoder(img)
+            patch = features[:, 1:].float()
+            grid = patch.reshape(
+                patch.shape[0], self.image_encoder.h_resolution,
+                self.image_encoder.w_resolution, patch.shape[-1])
+            bands = torch.chunk(grid, self.aiel_num_queries, dim=1)
+            means = torch.stack([b.mean(dim=(0, 1, 2)) for b in bands])
+            sums = means if sums is None else sums + means
+            count += 1
+        if count:
+            prior = sums / count
+            noise = 0.05 * prior.std() * torch.randn_like(prior)
+            self.aiel_queries.data.copy_(prior + noise)
+        self.train(was_training)
 
     def encode_text(self, label, mode='id'):
         """Text features for ``label`` under the ID-only or source-bias prompt."""
@@ -540,6 +667,27 @@ class build_transformer(nn.Module):
                         (diff - self.aiel_q_mu) / self.aiel_q_tau)
                 aiel_out = (aiel_lid, aiel_lsrc, aiel_ldom, aiel_q,
                             self.aiel_query_reliability, aiel_attn)
+                slots_norm = nn.functional.normalize(
+                    aiel_512.float(), dim=-1)
+                walk_probe = None
+                ride_probe = None
+                if self.aiel_null_weight > 0:
+                    walk_probe = nn.functional.normalize(
+                        self.aiel_walk_probe.float(), dim=-1).reshape(1, 1, -1)
+                    ride_probe = nn.functional.normalize(
+                        self.aiel_ride_probe.float(), dim=-1).reshape(1, 1, -1)
+                rid_logits = None
+                if self.aiel_region_id_weight > 0:
+                    rid_logits = torch.stack(
+                        [self.aiel_region_classifiers[k](
+                            aiel_512[:, k].float())
+                         for k in range(self.aiel_num_queries)], dim=1)
+                aiel_out = aiel_out + (slots_norm, walk_probe, ride_probe,
+                                       rid_logits,
+                                       nn.functional.normalize(
+                                           aiel_768.float(), dim=-1),
+                                       nn.functional.normalize(
+                                           img_feature_proj.float(), dim=-1))
                 if self.aiel_fusion_loss:
                     z_global = nn.functional.normalize(
                         img_feature_proj.float(), dim=-1)

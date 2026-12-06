@@ -175,6 +175,23 @@ _C.MODEL.AIEL_DIVERSITY_WEIGHT = 0.01
 # Only attention overlaps above this cosine value are penalised, so queries
 # may share torso/clothing evidence instead of being forced apart.
 _C.MODEL.AIEL_DIV_MARGIN = 0.3
+# Semantic null-space projection: pure state probes (without [ID]) are
+# pushed away from every query slot, giving a direct gradient path.
+_C.MODEL.AIEL_NULL_WEIGHT = 0.0
+# Pull query slots toward the text-aligned global CLS direction before the
+# null-space projection; without this the slots are nearly orthogonal to
+# the pure text probes and SNP has no usable gradient.
+_C.MODEL.AIEL_ALIGN_WEIGHT = 0.1
+_C.MODEL.AIEL_NULL_WALK_TEXT = 'a person walking on foot'
+_C.MODEL.AIEL_NULL_RIDE_TEXT = 'a person riding a bicycle'
+# Break query symmetry with a spatial prior instead of i.i.d. noise.
+_C.MODEL.AIEL_POS_INIT = False
+# Data-dependent query initialisation: set each query to the mean patch
+# feature of its horizontal band on a few training batches.
+_C.MODEL.AIEL_DATA_INIT = False
+_C.MODEL.AIEL_DATA_INIT_BATCHES = 4
+# Lightweight per-query identity supervision.
+_C.MODEL.AIEL_REGION_ID_WEIGHT = 0.0
 _C.MODEL.AIEL_FUSION_LOSS = True
 _C.MODEL.AIEL_RETRIEVAL = True
 # Per-query prior reliability (R_k) and state-evidence calibration.  The
