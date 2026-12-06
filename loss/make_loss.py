@@ -245,6 +245,14 @@ def make_loss(cfg, num_classes):    # modified by gu
                     lid_k, lsrc_k, ldom_k, q_k, rel_k, attn_k = aiel[:6]
                     slots_norm = walk_probe = ride_probe = rid_logits = None
                 z_global = aiel[11] if len(aiel) >= 12 else None
+                transport = aiel[12] if len(aiel) >= 13 else None
+                slot_rel = aiel[13] if len(aiel) >= 14 else rel_k
+                domain_sens = aiel[14] if len(aiel) >= 15 else None
+                AIEL_SLOT_STATE = None
+                AIEL_SLOT_DOMAIN = None
+                AIEL_OT_ROW = None
+                AIEL_OT_COL = None
+                AIEL_OT_ENT = None
                 temp_a = float(getattr(cfg.MODEL, 'SIBE_TEMP', 1.0))
                 if temp_a <= 0:
                     raise ValueError("MODEL.SIBE_TEMP must be > 0, got {}".format(temp_a))
@@ -329,6 +337,53 @@ def make_loss(cfg, num_classes):    # modified by gu
                     AIEL_ALIGN = (1.0 - cos_align).mean()
                     loss = align_weight * AIEL_ALIGN + loss
 
+                # Slot-wise RC-SIBE: state evidence is slot-specific, domain
+                # evidence is sample-level (never the state q).
+                slot_sibe = bool(getattr(cfg.MODEL, 'AIEL_SLOT_SIBE', False))
+                if slot_sibe and q_k is not None:
+                    rel_s = slot_rel.detach().float().view(1, -1)
+                    w_s = q_k.detach().float() * (1.0 - rel_s)
+                    w_s = w_s / w_s.mean().clamp_min(1e-6)
+                    AIEL_SLOT_STATE = (kl_s_k * w_s).mean()
+                    loss = (float(cfg.MODEL.AIEL_SLOT_STATE_WEIGHT) *
+                            AIEL_SLOT_STATE + loss)
+                    if ldom_k is not None:
+                        kl_d_k = F.kl_div(
+                            F.log_softmax(ldom_k.float() / temp_a, dim=-1),
+                            p_id_k, reduction='none').sum(dim=-1)
+                        if q_domain is not None:
+                            qd = q_domain.detach().float().unsqueeze(1)
+                        else:
+                            qd = torch.ones_like(kl_d_k)
+                        ds = (domain_sens.detach().float().view(1, -1)
+                              if domain_sens is not None else 1.0)
+                        w_d = qd * ds * (1.0 - rel_s)
+                        w_d = w_d / w_d.mean().clamp_min(1e-6)
+                        AIEL_SLOT_DOMAIN = (kl_d_k * w_d).mean()
+                        loss = (float(cfg.MODEL.AIEL_SLOT_DOMAIN_WEIGHT) *
+                                AIEL_SLOT_DOMAIN + loss)
+
+                if transport is not None:
+                    n_slots = transport.shape[1]
+                    row_err = (transport.sum(dim=-1) -
+                               1.0 / n_slots).abs().mean()
+                    n_patch = int(getattr(cfg.MODEL, 'AIEL_NUM_PATCHES', 128))
+                    if transport.shape[-1] == n_patch + 1:
+                        dust = float(getattr(cfg.MODEL, 'AIEL_DUSTBIN_MASS', 0.0))
+                        b_marg = torch.cat([
+                            torch.full((n_patch,), (1.0 - dust) / n_patch,
+                                       device=transport.device),
+                            torch.tensor([dust], device=transport.device)])
+                    else:
+                        b_marg = torch.full((n_patch,), 1.0 / n_patch,
+                                            device=transport.device)
+                    col_err = (transport.sum(dim=-2) - b_marg).abs().mean()
+                    p_safe = transport.clamp_min(1e-12)
+                    AIEL_OT_ROW = row_err.detach()
+                    AIEL_OT_COL = col_err.detach()
+                    AIEL_OT_ENT = (-(p_safe * p_safe.log()).sum(dim=-1)
+                                   ).mean().detach()
+
             PERTURB_KL_LOSS = None
             if perturb_score is not None:
                 temp = float(getattr(cfg.MODEL, 'PERTURB_KL_TEMP', 1.0))
@@ -369,6 +424,11 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'aiel_rid': None if AIEL_RID is None else float(AIEL_RID.detach()),
                 'aiel_q_std': None if AIEL_Q_STD is None else float(AIEL_Q_STD),
                 'aiel_align': None if AIEL_ALIGN is None else float(AIEL_ALIGN.detach()),
+                'aiel_slot_state': None if AIEL_SLOT_STATE is None else float(AIEL_SLOT_STATE.detach()),
+                'aiel_slot_domain': None if AIEL_SLOT_DOMAIN is None else float(AIEL_SLOT_DOMAIN.detach()),
+                'ot_row_err': None if AIEL_OT_ROW is None else float(AIEL_OT_ROW),
+                'ot_col_err': None if AIEL_OT_COL is None else float(AIEL_OT_COL),
+                'ot_entropy': None if AIEL_OT_ENT is None else float(AIEL_OT_ENT),
             }
             if AIEL_RID_PARTS is not None:
                 for k, val in enumerate(AIEL_RID_PARTS.tolist()):

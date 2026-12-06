@@ -100,6 +100,107 @@ class AielAttention(nn.Module):
         return self.out_proj(out), attn.mean(dim=1)
 
 
+def _sinkhorn_log(scores, a, b, eps, num_iters):
+    """Log-domain Sinkhorn for max <P, scores> + eps H(P)."""
+    k, n = a.numel(), b.numel()
+    log_a = torch.log(a).view(1, k, 1)
+    log_b = torch.log(b).view(1, 1, n)
+    f = torch.zeros(scores.shape[0], k, 1, device=scores.device,
+                    dtype=scores.dtype)
+    g = torch.zeros(scores.shape[0], 1, n, device=scores.device,
+                    dtype=scores.dtype)
+    for _ in range(num_iters):
+        f = eps * log_a - eps * torch.logsumexp(
+            (scores + g) / eps, dim=2, keepdim=True)
+        g = eps * log_b - eps * torch.logsumexp(
+            (scores + f) / eps, dim=1, keepdim=True)
+    return torch.exp((scores + f + g) / eps)
+
+
+class OTEvidenceRouter(nn.Module):
+    """Optimal-transport assignment of patch tokens to evidence slots.
+
+    Replaces softmax cross-attention; each slot receives exactly 1/K of the
+    total transport mass and every patch sends exactly 1/N, so slots cannot
+    all collapse onto the same patches.
+    """
+
+    def __init__(self, dim, num_heads, num_queries, num_patches,
+                 h_resolution, w_resolution, eps=0.07, num_iters=7,
+                 dustbin_mass=0.0, use_pos_bias=True):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError("dim must be divisible by num_heads")
+        self.dim = dim
+        self.num_heads = num_heads
+        self.num_queries = num_queries
+        self.num_patches = num_patches
+        self.head_dim = dim // num_heads
+        self.eps = float(eps)
+        self.num_iters = int(num_iters)
+        self.dustbin_mass = float(dustbin_mass)
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
+        self.out_proj = nn.Linear(dim, dim)
+        for layer in (self.q_proj, self.k_proj, self.v_proj, self.out_proj):
+            nn.init.xavier_uniform_(layer.weight)
+            nn.init.constant_(layer.bias, 0.0)
+        self.pos_bias = None
+        if use_pos_bias:
+            band = h_resolution // num_queries
+            if band * num_queries != h_resolution:
+                raise ValueError(
+                    "h_resolution must be divisible by K for the band prior")
+            bias = torch.zeros(num_queries, num_patches)
+            for k in range(num_queries):
+                rows = torch.arange(k * band, (k + 1) * band)
+                cols = torch.arange(w_resolution)
+                idx = (rows[:, None] * w_resolution + cols[None, :]).reshape(-1)
+                bias[k, idx] = 2.0
+            self.pos_bias = nn.Parameter(bias)
+        self.dustbin_score = None
+        if self.dustbin_mass > 0:
+            self.dustbin_score = nn.Parameter(torch.zeros(1))
+
+    def forward(self, queries, patch):
+        b, n, _ = patch.shape
+        k_slots = self.num_queries
+        q = self.q_proj(queries).reshape(
+            b, k_slots, self.num_heads, self.head_dim).transpose(1, 2).float()
+        k = self.k_proj(patch).reshape(
+            b, n, self.num_heads, self.head_dim).transpose(1, 2).float()
+        v = self.v_proj(patch).reshape(
+            b, n, self.num_heads, self.head_dim).transpose(1, 2).float()
+        q = nn.functional.normalize(q, dim=-1)
+        k = nn.functional.normalize(k, dim=-1)
+        scores = torch.einsum('bhkd,bhnd->bhkn', q, k).mean(dim=1)
+        if self.pos_bias is not None:
+            scores = scores + self.pos_bias.view(1, k_slots, n)
+
+        if self.dustbin_mass > 0:
+            bin_score = self.dustbin_score.view(1, 1, 1).expand(b, k_slots, 1)
+            scores_aug = torch.cat([scores, bin_score], dim=-1)
+            patch_mass = (1.0 - self.dustbin_mass) / n
+            b_marg = torch.cat([
+                torch.full((n,), patch_mass, device=scores.device,
+                           dtype=scores.dtype),
+                torch.tensor([self.dustbin_mass], device=scores.device,
+                             dtype=scores.dtype)])
+        else:
+            scores_aug = scores
+            b_marg = torch.full((n,), 1.0 / n, device=scores.device,
+                                dtype=scores.dtype)
+        a_marg = torch.full((k_slots,), 1.0 / k_slots, device=scores.device,
+                            dtype=scores.dtype)
+        transport = _sinkhorn_log(scores_aug, a_marg, b_marg,
+                                  self.eps, self.num_iters)
+        assignment = transport[..., :n] * k_slots
+        out = torch.einsum('bkn,bhnd->bhkd', assignment, v)
+        out = out.transpose(1, 2).reshape(b, k_slots, self.dim)
+        return self.out_proj(out.to(patch.dtype)), assignment, transport
+
+
 class build_transformer(nn.Module):
     def __init__(self, num_classes, camera_num, view_num, cfg):
         super(build_transformer, self).__init__()
@@ -216,10 +317,21 @@ class build_transformer(nn.Module):
             self.aiel_num_queries = k_queries
             self.aiel_queries = nn.Parameter(torch.empty(k_queries, self.in_planes))
             trunc_normal_(self.aiel_queries, std=0.02)
-            self.aiel_attn = AielAttention(
-                self.in_planes, n_heads, k_queries,
-                self.h_resolution * self.w_resolution,
-                self.h_resolution, self.w_resolution)
+            self.aiel_ot = bool(getattr(cfg.MODEL, 'AIEL_OT', False))
+            if self.aiel_ot:
+                self.aiel_attn = OTEvidenceRouter(
+                    self.in_planes, n_heads, k_queries,
+                    self.h_resolution * self.w_resolution,
+                    self.h_resolution, self.w_resolution,
+                    eps=cfg.MODEL.AIEL_OT_EPS,
+                    num_iters=cfg.MODEL.AIEL_OT_ITERS,
+                    dustbin_mass=cfg.MODEL.AIEL_DUSTBIN_MASS,
+                    use_pos_bias=bool(cfg.MODEL.AIEL_OT_POS_BIAS))
+            else:
+                self.aiel_attn = AielAttention(
+                    self.in_planes, n_heads, k_queries,
+                    self.h_resolution * self.w_resolution,
+                    self.h_resolution, self.w_resolution)
             self.aiel_norm1 = nn.LayerNorm(self.in_planes)
             self.aiel_norm2 = nn.LayerNorm(self.in_planes)
             self.aiel_ffn = nn.Sequential(
@@ -228,8 +340,15 @@ class build_transformer(nn.Module):
                 nn.Linear(self.in_planes * 4, self.in_planes))
 
             def _query_vector(name):
-                vec = torch.as_tensor(getattr(cfg.MODEL, name),
-                                      dtype=torch.float32).reshape(-1)
+                raw = getattr(cfg.MODEL, name)
+                if name == 'AIEL_SLOT_RELIABILITY':
+                    rel_file = getattr(cfg.MODEL, 'AIEL_SLOT_RELIABILITY_FILE', '')
+                    if rel_file:
+                        raw = rel_file
+                if isinstance(raw, str) and raw:
+                    ckpt = torch.load(raw, map_location='cpu')
+                    raw = ckpt['reliability'] if isinstance(ckpt, dict) else ckpt
+                vec = torch.as_tensor(raw, dtype=torch.float32).reshape(-1)
                 if vec.numel() == 1:
                     vec = vec.expand(k_queries).clone()
                 if vec.numel() != k_queries:
@@ -244,8 +363,18 @@ class build_transformer(nn.Module):
                 'aiel_q_mu', _query_vector('AIEL_Q_MU'), persistent=False)
             self.register_buffer(
                 'aiel_q_tau', _query_vector('AIEL_Q_TAU'), persistent=False)
+            self.register_buffer(
+                'aiel_slot_reliability',
+                _query_vector('AIEL_SLOT_RELIABILITY'), persistent=False)
+            self.register_buffer(
+                'aiel_domain_sens',
+                _query_vector('AIEL_DOMAIN_SENS'), persistent=False)
+            self.aiel_slot_sibe = bool(
+                getattr(cfg.MODEL, 'AIEL_SLOT_SIBE', False))
             self.aiel_fusion_loss = bool(cfg.MODEL.AIEL_FUSION_LOSS)
             self.aiel_retrieval = bool(cfg.MODEL.AIEL_RETRIEVAL)
+            self.aiel_retrieval_mode = str(
+                getattr(cfg.MODEL, 'AIEL_RETRIEVAL_MODE', 'fused'))
             if self.aiel_fusion_loss:
                 self.aiel_fusion_proj = nn.Linear(
                     self.in_planes_proj * (k_queries + 1), self.in_planes_proj)
@@ -257,7 +386,9 @@ class build_transformer(nn.Module):
             # Pure state probes without the identity prompt, used by the
             # semantic null-space projection.
             self.aiel_null_weight = float(getattr(cfg.MODEL, 'AIEL_NULL_WEIGHT', 0.0))
-            if self.aiel_null_weight > 0:
+            self.aiel_slot_sibe = bool(
+                getattr(cfg.MODEL, 'AIEL_SLOT_SIBE', False))
+            if self.aiel_null_weight > 0 or self.aiel_slot_sibe:
                 with torch.no_grad():
                     walk_ids = clip.tokenize(cfg.MODEL.AIEL_NULL_WALK_TEXT).cuda()
                     ride_ids = clip.tokenize(cfg.MODEL.AIEL_NULL_RIDE_TEXT).cuda()
@@ -415,11 +546,15 @@ class build_transformer(nn.Module):
         patch = image_features[:, 1:]
         queries = self.aiel_queries.to(patch.dtype).unsqueeze(0).expand(
             patch.shape[0], -1, -1)
-        attn_out, attn_w = self.aiel_attn(queries, patch)
+        if self.aiel_ot:
+            attn_out, attn_w, transport = self.aiel_attn(queries, patch)
+        else:
+            attn_out, attn_w = self.aiel_attn(queries, patch)
+            transport = None
         hidden = self.aiel_norm1(queries + attn_out)
         hidden = self.aiel_norm2(hidden + self.aiel_ffn(hidden))
         region_proj = hidden @ self.image_encoder.proj.to(hidden.dtype)
-        return hidden, region_proj, attn_w
+        return hidden, region_proj, attn_w, transport
 
     @torch.no_grad()
     def init_aiel_queries_from_loader(self, loader, device, n_batches=4):
@@ -438,7 +573,7 @@ class build_transformer(nn.Module):
         for step, batch in enumerate(loader):
             if step >= n_batches:
                 break
-            img = batch[0].to(device)
+            img = batch[1].to(device) if len(batch) >= 2 else batch[0].to(device)
             _, features, _ = self.image_encoder(img)
             patch = features[:, 1:].float()
             grid = patch.reshape(
@@ -611,11 +746,20 @@ class build_transformer(nn.Module):
         aiel_768 = None
         aiel_512 = None
         aiel_attn = None
+        aiel_transport = None
         if self.use_aiel:
-            aiel_768, aiel_512, aiel_attn = self._aiel_regions(image_features)
+            aiel_768, aiel_512, aiel_attn, aiel_transport = self._aiel_regions(
+                image_features)
 
         feat = self.bottleneck(img_feature)
         feat_proj = self.bottleneck_proj(img_feature_proj)
+        aiel_fused = None
+        if self.use_aiel and self.aiel_fusion_loss:
+            z_g = nn.functional.normalize(img_feature_proj.float(), dim=-1)
+            slots_f = nn.functional.normalize(
+                aiel_512.float(), dim=-1).reshape(
+                    img_feature_proj.shape[0], -1)
+            aiel_fused = self.aiel_fusion_proj(torch.cat([z_g, slots_f], dim=1))
 
         if self.training:
             if not self._text_features_ready:
@@ -671,7 +815,7 @@ class build_transformer(nn.Module):
                     aiel_512.float(), dim=-1)
                 walk_probe = None
                 ride_probe = None
-                if self.aiel_null_weight > 0:
+                if hasattr(self, 'aiel_walk_probe'):
                     walk_probe = nn.functional.normalize(
                         self.aiel_walk_probe.float(), dim=-1).reshape(1, 1, -1)
                     ride_probe = nn.functional.normalize(
@@ -687,19 +831,15 @@ class build_transformer(nn.Module):
                                        nn.functional.normalize(
                                            aiel_768.float(), dim=-1),
                                        nn.functional.normalize(
-                                           img_feature_proj.float(), dim=-1))
+                                           img_feature_proj.float(), dim=-1),
+                                       aiel_transport,
+                                       self.aiel_slot_reliability,
+                                       self.aiel_domain_sens)
                 if self.aiel_fusion_loss:
-                    z_global = nn.functional.normalize(
-                        img_feature_proj.float(), dim=-1)
-                    slots = nn.functional.normalize(
-                        aiel_512.float(), dim=-1).reshape(
-                            img_feature_proj.shape[0], -1)
-                    fused = self.aiel_fusion_proj(
-                        torch.cat([z_global, slots], dim=1))
                     cls_score = [cls_score, cls_score_proj,
-                                 self.classifier_aiel(fused)]
+                                 self.classifier_aiel(aiel_fused)]
                     feat = [img_feature_last, img_feature,
-                            img_feature_proj, fused]
+                            img_feature_proj, aiel_fused]
 
             region_logits = None
             if self.use_sibe_region_loss:
@@ -754,9 +894,17 @@ class build_transformer(nn.Module):
                     sibe_weights, region_logits, aiel_out)
 
         if self.use_aiel and self.aiel_retrieval:
-            slots = nn.functional.normalize(
-                aiel_512.float(), dim=-1).reshape(img_feature.shape[0], -1)
-            return torch.cat([img_feature, img_feature_proj, slots], dim=1)
+            if self.aiel_retrieval_mode == 'global':
+                return torch.cat([img_feature, img_feature_proj], dim=1)
+            if self.aiel_retrieval_mode == 'concat':
+                slots_out = nn.functional.normalize(
+                    aiel_512.float(), dim=-1).reshape(
+                        img_feature.shape[0], -1)
+                return torch.cat([
+                    nn.functional.normalize(img_feature_proj.float(), dim=-1),
+                    slots_out], dim=1)
+            if aiel_fused is not None:
+                return aiel_fused
         if self.neck_feat == 'after':
             return torch.cat([feat, feat_proj], dim=1)
         return torch.cat([img_feature, img_feature_proj], dim=1)

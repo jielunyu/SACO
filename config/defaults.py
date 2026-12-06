@@ -192,8 +192,28 @@ _C.MODEL.AIEL_DATA_INIT = False
 _C.MODEL.AIEL_DATA_INIT_BATCHES = 4
 # Lightweight per-query identity supervision.
 _C.MODEL.AIEL_REGION_ID_WEIGHT = 0.0
+# ---------------------------------------------------------------------------
+# OT-AIEL: Sinkhorn evidence routing + slot-wise RC-SIBE.
+# ---------------------------------------------------------------------------
+_C.MODEL.AIEL_OT = False
+_C.MODEL.AIEL_OT_EPS = 0.07
+_C.MODEL.AIEL_OT_ITERS = 7
+_C.MODEL.AIEL_OT_POS_BIAS = True
+_C.MODEL.AIEL_DUSTBIN_MASS = 0.0
+_C.MODEL.AIEL_NUM_PATCHES = 128
+_C.MODEL.AIEL_SLOT_SIBE = False
+_C.MODEL.AIEL_SLOT_STATE_WEIGHT = 1.0
+_C.MODEL.AIEL_SLOT_DOMAIN_WEIGHT = 0.25
+# Per-slot identity reliability R_k.  Must be recomputed for OT slots; the
+# old three-region statistics must not be reused.
+_C.MODEL.AIEL_SLOT_RELIABILITY = [0.3, 0.3, 0.3, 0.3]
+_C.MODEL.AIEL_SLOT_RELIABILITY_FILE = ''
+_C.MODEL.AIEL_DOMAIN_SENS = [1.0, 1.0, 1.0, 1.0]
 _C.MODEL.AIEL_FUSION_LOSS = True
 _C.MODEL.AIEL_RETRIEVAL = True
+# Descriptor used at inference: 'fused' (W_f), 'concat' (global + slots),
+# or 'global' (original CLIP-ReID descriptor).
+_C.MODEL.AIEL_RETRIEVAL_MODE = 'fused'
 # Per-query prior reliability (R_k) and state-evidence calibration.  The
 # defaults copy the three fixed-region statistics and repeat the middle value.
 _C.MODEL.AIEL_QUERY_RELIABILITY = [0.2429, 0.3109, 0.3091, 0.3109]

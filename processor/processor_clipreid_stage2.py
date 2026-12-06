@@ -187,6 +187,7 @@ def do_train_stage2(cfg,
                             "L_sibes: {}, L_sibed: {}, L_reg: {}, "
                             "L_reg_r: {}/{}/{}, L_regid: {}, id_r: {}/{}/{}, "
                             "L_aiel: {}, L_adiv: {}, L_anull: {}, L_aalign: {}, L_arid: {}, q_std: {}, "
+                            "L_sst: {}, L_sdm: {}, ot_r/c/H: {:.4f}/{:.4f}/{:.3f}, "
                             "q_k: {}/{}/{}/{}, "
                             "q: {}, q_r: {}/{}/{}, qd: {}, "
                             "L_kl: {}, Base Lr: {:.2e}"
@@ -201,6 +202,11 @@ def do_train_stage2(cfg,
                                     _fmt('aiel_rc'), _fmt('aiel_div'),
                                     _fmt('aiel_null'), _fmt('aiel_align'),
                                     _fmt('aiel_rid'), _fmt('aiel_q_std'),
+                                    _fmt('aiel_slot_state'),
+                                    _fmt('aiel_slot_domain'),
+                                    (parts.get('ot_row_err') or 0.0),
+                                    (parts.get('ot_col_err') or 0.0),
+                                    (parts.get('ot_entropy') or 0.0),
                                     _fmt('aiel_q_k0'), _fmt('aiel_q_k1'),
                                     _fmt('aiel_q_k2'), _fmt('aiel_q_k3'),
                                     _fmt('sibe_q'),
