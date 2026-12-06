@@ -73,7 +73,7 @@ def make_loss(cfg, num_classes):    # modified by gu
     elif cfg.DATALOADER.SAMPLER == 'softmax_triplet':
         def loss_func(score, feat, target, target_cam, i2tscore=None, i2tscore_src=None,
                       perturb_score=None, sibe_weights=None, i2tscore_domain=None,
-                      region_logits=None):
+                      region_logits=None, aiel=None):
             # ``i2tscore``     : image-text logits with the ID-only anchor
             # ``i2tscore_src`` : image-text logits with the source-bias anchor
             if isinstance(score, list):
@@ -228,6 +228,52 @@ def make_loss(cfg, num_classes):    # modified by gu
                         SIBE_ANCHOR_COS = region_diag.get('anchor_cos')
                 loss = cfg.MODEL.SIBE_REGION_WEIGHT * SIBE_REGION_LOSS + loss
 
+            AIEL_RC = None
+            AIEL_RC_DOMAIN = None
+            AIEL_DIV = None
+            AIEL_Q = None
+            if aiel is not None and getattr(cfg.MODEL, 'AIEL', False):
+                lid_k, lsrc_k, ldom_k, q_k, rel_k, attn_k = aiel
+                temp_a = float(getattr(cfg.MODEL, 'SIBE_TEMP', 1.0))
+                if temp_a <= 0:
+                    raise ValueError("MODEL.SIBE_TEMP must be > 0, got {}".format(temp_a))
+                p_id_k = F.softmax(lid_k.detach().float() / temp_a, dim=-1)
+                kl_s_k = F.kl_div(
+                    F.log_softmax(lsrc_k.float() / temp_a, dim=-1),
+                    p_id_k, reduction='none').sum(dim=-1)
+                if q_k is not None:
+                    w_k = q_k.detach().float()
+                    AIEL_Q = w_k.mean(dim=0)
+                else:
+                    w_k = torch.ones_like(kl_s_k)
+                # Query-wise reliability calibration: q_k * (1 - R_k).
+                w_k = w_k * (1.0 - rel_k.detach().float().view(1, -1))
+                w_k = w_k / w_k.mean().clamp_min(1e-6)
+                AIEL_RC = (kl_s_k * w_k).mean()
+                loss = cfg.MODEL.AIEL_RC_WEIGHT * AIEL_RC + loss
+                if (ldom_k is not None and
+                        float(getattr(cfg.MODEL, 'AIEL_DOMAIN_WEIGHT', 0.0)) > 0):
+                    kl_d_k = F.kl_div(
+                        F.log_softmax(ldom_k.float() / temp_a, dim=-1),
+                        p_id_k, reduction='none').sum(dim=-1)
+                    w_dk = q_k.detach().float() if q_k is not None else torch.ones_like(kl_d_k)
+                    w_dk = w_dk * (1.0 - rel_k.detach().float().view(1, -1))
+                    w_dk = w_dk / w_dk.mean().clamp_min(1e-6)
+                    AIEL_RC_DOMAIN = (kl_d_k * w_dk).mean()
+                    loss = cfg.MODEL.AIEL_DOMAIN_WEIGHT * AIEL_RC_DOMAIN + loss
+                if (float(getattr(cfg.MODEL, 'AIEL_DIVERSITY_WEIGHT', 0.0)) > 0 and
+                        attn_k is not None):
+                    attn_n = attn_k.float()
+                    attn_n = attn_n / attn_n.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                    sim = attn_n @ attn_n.transpose(1, 2)
+                    n_q = sim.shape[-1]
+                    eye = torch.eye(n_q, device=sim.device).unsqueeze(0)
+                    margin = float(getattr(cfg.MODEL, 'AIEL_DIV_MARGIN', 0.3))
+                    overlap = (sim - margin).clamp_min(0.0) * (1.0 - eye)
+                    AIEL_DIV = (overlap ** 2).sum() / (
+                        sim.shape[0] * n_q * max(n_q - 1, 1))
+                    loss = cfg.MODEL.AIEL_DIVERSITY_WEIGHT * AIEL_DIV + loss
+
             PERTURB_KL_LOSS = None
             if perturb_score is not None:
                 temp = float(getattr(cfg.MODEL, 'PERTURB_KL_TEMP', 1.0))
@@ -261,7 +307,13 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'sibe_region_domain': None if SIBE_REGION_DOMAIN is None else float(SIBE_REGION_DOMAIN.detach()),
                 'sibe_region_id': None if SIBE_REGION_ID is None else float(SIBE_REGION_ID.detach()),
                 'perturb_kl': None if PERTURB_KL_LOSS is None else float(PERTURB_KL_LOSS.detach()),
+                'aiel_rc': None if AIEL_RC is None else float(AIEL_RC.detach()),
+                'aiel_rc_domain': None if AIEL_RC_DOMAIN is None else float(AIEL_RC_DOMAIN.detach()),
+                'aiel_div': None if AIEL_DIV is None else float(AIEL_DIV.detach()),
             }
+            if AIEL_Q is not None:
+                for k, val in enumerate(AIEL_Q.tolist()):
+                    loss_func.last_losses['aiel_q_k{}'.format(k)] = val
             if SIBE_REGION_ID_PARTS is not None:
                 for r, val in enumerate(SIBE_REGION_ID_PARTS.tolist()):
                     loss_func.last_losses['sibe_id_r{}'.format(r)] = val

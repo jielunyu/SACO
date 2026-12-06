@@ -41,6 +41,10 @@ def make_optimizer_2stage(cfg, model, center_criterion):
             if "classifier" in key or "arcface" in key:
                 lr = cfg.SOLVER.BASE_LR * 2
                 print('Using two times learning rate for fc ')
+        if "aiel" in key:
+            # Randomly initialised decoder: give it a larger step than the
+            # CLIP trunk without changing the trunk's learning rate.
+            lr = cfg.SOLVER.STAGE2.BASE_LR * cfg.SOLVER.STAGE2.AIEL_LR_MULT
         
         params += [{"params": [value], "lr": lr, "weight_decay": weight_decay}]
         keys += [key]

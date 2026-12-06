@@ -144,6 +144,61 @@ class build_transformer(nn.Module):
             getattr(cfg.MODEL, 'SIBE_SHUFFLE_Q_THRESHOLD', 0.55))
         self.patch_shuffle_rows = (getattr(self.image_encoder, 'h_resolution', 1) // 2,
                                    getattr(self.image_encoder, 'h_resolution', 1))
+
+        # ------------------------------------------------------------------
+        # AIEL: posterior region-query decoder.  K learnable queries
+        # cross-attend to the final ViT patch tokens; 768-D slots carry
+        # identity discrimination and are projected to the 512-D CLIP space
+        # for state/domain semantic matching.
+        # ------------------------------------------------------------------
+        self.use_aiel = bool(getattr(cfg.MODEL, 'AIEL', False))
+        if self.use_aiel:
+            if self.model_name != 'ViT-B-16':
+                raise ValueError("AIEL currently supports ViT-B-16 only")
+            k_queries = int(cfg.MODEL.AIEL_NUM_QUERIES)
+            n_heads = int(cfg.MODEL.AIEL_NUM_HEADS)
+            if self.in_planes % n_heads != 0:
+                raise ValueError(
+                    "AIEL_NUM_HEADS must divide {}".format(self.in_planes))
+            self.aiel_num_queries = k_queries
+            self.aiel_queries = nn.Parameter(torch.empty(k_queries, self.in_planes))
+            trunc_normal_(self.aiel_queries, std=0.02)
+            self.aiel_attn = nn.MultiheadAttention(
+                self.in_planes, n_heads, batch_first=True)
+            self.aiel_norm1 = nn.LayerNorm(self.in_planes)
+            self.aiel_norm2 = nn.LayerNorm(self.in_planes)
+            self.aiel_ffn = nn.Sequential(
+                nn.Linear(self.in_planes, self.in_planes * 4),
+                nn.GELU(),
+                nn.Linear(self.in_planes * 4, self.in_planes))
+
+            def _query_vector(name):
+                vec = torch.as_tensor(getattr(cfg.MODEL, name),
+                                      dtype=torch.float32).reshape(-1)
+                if vec.numel() == 1:
+                    vec = vec.expand(k_queries).clone()
+                if vec.numel() != k_queries:
+                    raise ValueError(
+                        "{} must have {} entries".format(name, k_queries))
+                return vec
+
+            self.register_buffer(
+                'aiel_query_reliability',
+                _query_vector('AIEL_QUERY_RELIABILITY'), persistent=False)
+            self.register_buffer(
+                'aiel_q_mu', _query_vector('AIEL_Q_MU'), persistent=False)
+            self.register_buffer(
+                'aiel_q_tau', _query_vector('AIEL_Q_TAU'), persistent=False)
+            self.aiel_fusion_loss = bool(cfg.MODEL.AIEL_FUSION_LOSS)
+            self.aiel_retrieval = bool(cfg.MODEL.AIEL_RETRIEVAL)
+            if self.aiel_fusion_loss:
+                self.aiel_fusion_proj = nn.Linear(
+                    self.in_planes_proj * (k_queries + 1), self.in_planes_proj)
+                self.aiel_fusion_proj.apply(weights_init_kaiming)
+                self.classifier_aiel = nn.Linear(
+                    self.in_planes_proj, num_classes, bias=False)
+                self.classifier_aiel.apply(weights_init_classifier)
+
         self.sibe_q_split = [int(v) for v in cfg.MODEL.SCIES_REGION_SPLIT]
         region_domain_sens = torch.as_tensor(
             cfg.MODEL.SIBE_REGION_DOMAIN_SENS, dtype=torch.float32).reshape(-1)
@@ -259,6 +314,18 @@ class build_transformer(nn.Module):
         if teacher is not None:
             teacher.eval()
         return self
+
+    def _aiel_regions(self, image_features):
+        """K query slots aggregated from the final ViT patch tokens."""
+        patch = image_features[:, 1:]
+        queries = self.aiel_queries.to(patch.dtype).unsqueeze(0).expand(
+            patch.shape[0], -1, -1)
+        attn_out, attn_w = self.aiel_attn(
+            queries, patch, patch, need_weights=True)
+        hidden = self.aiel_norm1(queries + attn_out)
+        hidden = self.aiel_norm2(hidden + self.aiel_ffn(hidden))
+        region_proj = hidden @ self.image_encoder.proj.to(hidden.dtype)
+        return hidden, region_proj, attn_w
 
     def encode_text(self, label, mode='id'):
         """Text features for ``label`` under the ID-only or source-bias prompt."""
@@ -414,6 +481,12 @@ class build_transformer(nn.Module):
             img_feature = image_features[:, 0]
             img_feature_proj = image_features_proj[:, 0]
 
+        aiel_768 = None
+        aiel_512 = None
+        aiel_attn = None
+        if self.use_aiel:
+            aiel_768, aiel_512, aiel_attn = self._aiel_regions(image_features)
+
         feat = self.bottleneck(img_feature)
         feat_proj = self.bottleneck_proj(img_feature_proj)
 
@@ -438,6 +511,47 @@ class build_transformer(nn.Module):
             if self.use_sibe_factorized:
                 tf_domain = self.text_features_domain.to(img_feature_proj.dtype)
                 logits_domain = img_feature_proj @ tf_domain.t()
+
+            aiel_out = None
+            if self.use_aiel:
+                tf_id_a = self.text_features_id.to(aiel_512.dtype)
+                tf_src_a = self.text_features_src.to(aiel_512.dtype)
+                aiel_lid = torch.einsum('bkd,cd->bkc', aiel_512, tf_id_a)
+                aiel_lsrc = torch.einsum('bkd,cd->bkc', aiel_512, tf_src_a)
+                aiel_ldom = None
+                if self.use_sibe_factorized:
+                    tf_dom_a = self.text_features_domain.to(aiel_512.dtype)
+                    aiel_ldom = torch.einsum('bkd,cd->bkc', aiel_512, tf_dom_a)
+                aiel_q = None
+                if self.use_sibe_rc:
+                    if self.sibe_rc_native == 'walk':
+                        native_t, other_t = self.sibe_rc_walk_text, self.sibe_rc_ride_text
+                    else:
+                        native_t, other_t = self.sibe_rc_ride_text, self.sibe_rc_walk_text
+                    native_t = nn.functional.normalize(
+                        native_t.float().reshape(-1), dim=-1)
+                    other_t = nn.functional.normalize(
+                        other_t.float().reshape(-1), dim=-1)
+                    slots = nn.functional.normalize(
+                        aiel_512.detach().float(), dim=-1)
+                    diff = ((slots * native_t).sum(-1) -
+                            (slots * other_t).sum(-1))
+                    aiel_q = torch.sigmoid(
+                        (diff - self.aiel_q_mu) / self.aiel_q_tau)
+                aiel_out = (aiel_lid, aiel_lsrc, aiel_ldom, aiel_q,
+                            self.aiel_query_reliability, aiel_attn)
+                if self.aiel_fusion_loss:
+                    z_global = nn.functional.normalize(
+                        img_feature_proj.float(), dim=-1)
+                    slots = nn.functional.normalize(
+                        aiel_512.float(), dim=-1).reshape(
+                            img_feature_proj.shape[0], -1)
+                    fused = self.aiel_fusion_proj(
+                        torch.cat([z_global, slots], dim=1))
+                    cls_score = [cls_score, cls_score_proj,
+                                 self.classifier_aiel(fused)]
+                    feat = [img_feature_last, img_feature,
+                            img_feature_proj, fused]
 
             region_logits = None
             if self.use_sibe_region_loss:
@@ -479,11 +593,22 @@ class build_transformer(nn.Module):
                 region_logits = (lid_r, lsrc_r, ldom_r, region_w, region_rel,
                                  region_w_domain, region_diag)
 
-            return ([cls_score, cls_score_proj],
-                    [img_feature_last, img_feature, img_feature_proj],
+            if isinstance(cls_score, list):
+                score_out = cls_score
+            else:
+                score_out = [cls_score, cls_score_proj]
+            if isinstance(feat, list):
+                feat_out = feat
+            else:
+                feat_out = [img_feature_last, img_feature, img_feature_proj]
+            return (score_out, feat_out,
                     img_feature_proj, logits_id, logits_src, logits_domain,
-                    sibe_weights, region_logits)
+                    sibe_weights, region_logits, aiel_out)
 
+        if self.use_aiel and self.aiel_retrieval:
+            slots = nn.functional.normalize(
+                aiel_512.float(), dim=-1).reshape(img_feature.shape[0], -1)
+            return torch.cat([img_feature, img_feature_proj, slots], dim=1)
         if self.neck_feat == 'after':
             return torch.cat([feat, feat_proj], dim=1)
         return torch.cat([img_feature, img_feature_proj], dim=1)

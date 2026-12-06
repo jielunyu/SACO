@@ -126,7 +126,7 @@ def do_train_stage2(cfg,
                 target_view = None
             if cfg.MODEL.PERTURB_STREAM:
                 with amp.autocast(enabled=True):
-                    score, feat, image_features, logits_id, logits_src, _, _, _ = model(
+                    score, feat, image_features, logits_id, logits_src, _, _, _, _ = model(
                         x=img, label=target, cam_label=target_cam,
                         view_label=target_view, perturb=False, x_weak=img_weak)
                     logits = logits_id
@@ -136,7 +136,7 @@ def do_train_stage2(cfg,
                 scaler.scale(loss).backward()
 
                 with amp.autocast(enabled=True):
-                    _, _, _, logits_perturb, _, _, _, _ = model(
+                    _, _, _, logits_perturb, _, _, _, _, _ = model(
                         x=img, label=target, cam_label=target_cam,
                         view_label=target_view, perturb=True, x_weak=img_weak)
                 kl_loss = perturb_kl_loss(logits_id, logits_perturb,
@@ -145,12 +145,12 @@ def do_train_stage2(cfg,
                 scaler.scale(cfg.MODEL.PERTURB_KL_WEIGHT * kl_loss).backward()
             else:
                 with amp.autocast(enabled=True):
-                    score, feat, image_features, logits_id, logits_src, logits_domain, sibe_weights, region_logits = model(
+                    score, feat, image_features, logits_id, logits_src, logits_domain, sibe_weights, region_logits, aiel = model(
                         x=img, label=target, cam_label=target_cam,
                         view_label=target_view, x_weak=img_weak)
                     logits = logits_id
                     loss = loss_fn(score, feat, target, target_cam, logits_id, logits_src,
-                                   None, sibe_weights, logits_domain, region_logits)
+                                   None, sibe_weights, logits_domain, region_logits, aiel)
                 scaler.scale(loss).backward()
 
             scaler.step(optimizer)
@@ -180,6 +180,7 @@ def do_train_stage2(cfg,
                             "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_sibe: {}, "
                             "L_sibes: {}, L_sibed: {}, L_reg: {}, "
                             "L_reg_r: {}/{}/{}, L_regid: {}, id_r: {}/{}/{}, "
+                            "L_aiel: {}, L_adiv: {}, q_k: {}/{}/{}/{}, "
                             "q: {}, q_r: {}/{}/{}, qd: {}, "
                             "L_kl: {}, Base Lr: {:.2e}"
                             .format(epoch, (n_iter + 1), len(train_loader_stage2),
@@ -190,6 +191,9 @@ def do_train_stage2(cfg,
                                     _fmt('sibe_reg_r0'), _fmt('sibe_reg_r1'), _fmt('sibe_reg_r2'),
                                     _fmt('sibe_region_id'),
                                     _fmt('sibe_id_r0'), _fmt('sibe_id_r1'), _fmt('sibe_id_r2'),
+                                    _fmt('aiel_rc'), _fmt('aiel_div'),
+                                    _fmt('aiel_q_k0'), _fmt('aiel_q_k1'),
+                                    _fmt('aiel_q_k2'), _fmt('aiel_q_k3'),
                                     _fmt('sibe_q'),
                                     _fmt('sibe_q_r0'), _fmt('sibe_q_r1'), _fmt('sibe_q_r2'),
                                     _fmt('sibe_qd'),

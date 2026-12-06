@@ -163,6 +163,25 @@ _C.MODEL.SIBE_REGION_ID_WEIGHT = 0.1
 # Estimate q from a weakly augmented view that shares geometry with the
 # strongly augmented student view (Random Erasing only on the latter).
 _C.MODEL.SIBE_WEAK_VIEW = False
+# ---------------------------------------------------------------------------
+# AIEL: posterior region-query decoder on top of the RC-SIBE backbone.
+# ---------------------------------------------------------------------------
+_C.MODEL.AIEL = False
+_C.MODEL.AIEL_NUM_QUERIES = 4
+_C.MODEL.AIEL_NUM_HEADS = 8
+_C.MODEL.AIEL_RC_WEIGHT = 1.0
+_C.MODEL.AIEL_DOMAIN_WEIGHT = 0.0
+_C.MODEL.AIEL_DIVERSITY_WEIGHT = 0.01
+# Only attention overlaps above this cosine value are penalised, so queries
+# may share torso/clothing evidence instead of being forced apart.
+_C.MODEL.AIEL_DIV_MARGIN = 0.3
+_C.MODEL.AIEL_FUSION_LOSS = True
+_C.MODEL.AIEL_RETRIEVAL = True
+# Per-query prior reliability (R_k) and state-evidence calibration.  The
+# defaults copy the three fixed-region statistics and repeat the middle value.
+_C.MODEL.AIEL_QUERY_RELIABILITY = [0.2429, 0.3109, 0.3091, 0.3109]
+_C.MODEL.AIEL_Q_MU = [0.0248, 0.0155, 0.0060, 0.0155]
+_C.MODEL.AIEL_Q_TAU = [0.0338, 0.0325, 0.0234, 0.0325]
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
@@ -309,6 +328,8 @@ _C.SOLVER.STAGE2.WEIGHT_DECAY_BIAS = 0.0005
 _C.SOLVER.STAGE2.GAMMA = 0.1
 # decay step of learning rate
 _C.SOLVER.STAGE2.STEPS = (40, 70)
+# learning-rate multiplier for the randomly initialised AIEL decoder
+_C.SOLVER.STAGE2.AIEL_LR_MULT = 5.0
 # warm up factor
 _C.SOLVER.STAGE2.WARMUP_FACTOR = 0.01
 #  warm up epochs
