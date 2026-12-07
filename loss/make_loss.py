@@ -237,6 +237,8 @@ def make_loss(cfg, num_classes):    # modified by gu
             AIEL_RID_PARTS = None
             AIEL_Q_STD = None
             AIEL_ALIGN = None
+            AIEL_ORTH = None
+            AIEL_STATE_CLS = None
             if aiel is not None and getattr(cfg.MODEL, 'AIEL', False):
                 if len(aiel) >= 10:
                     (lid_k, lsrc_k, ldom_k, q_k, rel_k, attn_k,
@@ -248,6 +250,27 @@ def make_loss(cfg, num_classes):    # modified by gu
                 transport = aiel[12] if len(aiel) >= 13 else None
                 slot_rel = aiel[13] if len(aiel) >= 14 else rel_k
                 domain_sens = aiel[14] if len(aiel) >= 15 else None
+                slot_roles = list(getattr(cfg.MODEL, 'AIEL_SLOT_ROLES', []))
+                role_mask_id = None
+                role_mask_state = None
+                if slot_roles:
+                    if q_k is None:
+                        raise ValueError(
+                            "AIEL_SLOT_ROLES requires AIEL query slots")
+                    if len(slot_roles) != q_k.shape[1]:
+                        raise ValueError(
+                            "AIEL_SLOT_ROLES has {} entries, expected {}".format(
+                                len(slot_roles), q_k.shape[1]))
+                    if any(r not in ('id', 'state', 'null') for r in slot_roles):
+                        raise ValueError(
+                            "AIEL_SLOT_ROLES entries must be id/state/null")
+                    role_mask_id = torch.tensor(
+                        [1.0 if r == 'id' else 0.0 for r in slot_roles],
+                        device=q_k.device)
+                    role_mask_state = torch.tensor(
+                        [1.0 if r == 'state' else 0.0 for r in slot_roles],
+                        device=q_k.device)
+                AIEL_ORTH = None
                 AIEL_SLOT_STATE = None
                 AIEL_SLOT_DOMAIN = None
                 AIEL_OT_ROW = None
@@ -306,6 +329,11 @@ def make_loss(cfg, num_classes):    # modified by gu
                         w_null = q_k.detach().float()
                     else:
                         w_null = torch.ones_like(cos_w)
+                    if role_mask_state is not None:
+                        # Only state-role slots should be pushed away from the
+                        # walk/ride semantics; identity slots must keep the
+                        # body-shape and clothing cues they need.
+                        w_null = w_null * role_mask_state.view(1, -1)
                     w_null = w_null / w_null.mean().clamp_min(1e-6)
                     AIEL_NULL = (w_null * (cos_w.pow(2) + cos_r.pow(2))).mean()
                     loss = null_weight * AIEL_NULL + loss
@@ -323,7 +351,13 @@ def make_loss(cfg, num_classes):    # modified by gu
                         ce_k = 0.9 * nll - 0.1 * logp.mean(dim=-1)
                     else:
                         ce_k = nll
-                    AIEL_RID = ce_k.mean()
+                    if role_mask_id is not None:
+                        # Identity supervision only on identity-role slots.
+                        m = role_mask_id.view(1, -1)
+                        AIEL_RID = (ce_k * m).sum(dim=-1).mean() / max(
+                            float(role_mask_id.sum()), 1.0)
+                    else:
+                        AIEL_RID = ce_k.mean()
                     AIEL_RID_PARTS = ce_k.view(n_b, n_k).mean(dim=0).detach()
                     loss = rid_weight * AIEL_RID + loss
 
@@ -334,23 +368,88 @@ def make_loss(cfg, num_classes):    # modified by gu
                 if (align_weight > 0 and slots_norm is not None and
                         z_global is not None):
                     cos_align = (slots_norm * z_global.unsqueeze(1)).sum(dim=-1)
-                    AIEL_ALIGN = (1.0 - cos_align).mean()
-                    loss = align_weight * AIEL_ALIGN + loss
+                    if role_mask_id is not None:
+                        sel = role_mask_id.bool()
+                        if bool(sel.any()):
+                            cos_align = cos_align[:, sel]
+                            AIEL_ALIGN = (1.0 - cos_align).mean()
+                            loss = align_weight * AIEL_ALIGN + loss
+                    else:
+                        AIEL_ALIGN = (1.0 - cos_align).mean()
+                        loss = align_weight * AIEL_ALIGN + loss
+
+                # Decorrelate identity-role and state-role evidence so the
+                # state slot cannot leak its content into the identity slots.
+                orth_weight = float(getattr(cfg.MODEL, 'AIEL_ORTH_WEIGHT', 0.0))
+                if (orth_weight > 0 and slots_norm is not None and
+                        role_mask_id is not None and
+                        float(role_mask_id.sum()) > 0 and
+                        float(role_mask_state.sum()) > 0):
+                    z_id = slots_norm[:, role_mask_id.bool()]
+                    z_st = slots_norm[:, role_mask_state.bool()]
+                    gram = torch.einsum('bid,bjd->bij', z_id, z_st)
+                    AIEL_ORTH = (gram ** 2).mean()
+                    loss = orth_weight * AIEL_ORTH + loss
+
+                # State-role slots model the native state semantics, so the
+                # identity slots do not have to encode them.
+                AIEL_STATE_CLS = None
+                state_cls_weight = float(
+                    getattr(cfg.MODEL, 'AIEL_STATE_SLOT_WEIGHT', 0.0))
+                if (state_cls_weight > 0 and slots_norm is not None and
+                        role_mask_state is not None and
+                        float(role_mask_state.sum()) > 0 and
+                        walk_probe is not None and ride_probe is not None):
+                    temp_sc = float(getattr(
+                        cfg.MODEL, 'AIEL_STATE_SLOT_TEMP', 0.07))
+                    if temp_sc <= 0:
+                        raise ValueError(
+                            "MODEL.AIEL_STATE_SLOT_TEMP must be > 0")
+                    # walk_probe / ride_probe: [1,1,D] normalised.
+                    logit_walk = (slots_norm * walk_probe).sum(dim=-1) / temp_sc
+                    logit_ride = (slots_norm * ride_probe).sum(dim=-1) / temp_sc
+                    logits_state = torch.stack([logit_walk, logit_ride], dim=-1)
+                    native_idx = 0 if cfg.MODEL.NATIVE_STATE == 'walk' else 1
+                    n_b, n_k = logits_state.shape[:2]
+                    target_sc = torch.full(
+                        (n_b, n_k), native_idx, dtype=torch.long,
+                        device=logits_state.device)
+                    ce_sc = F.cross_entropy(
+                        logits_state.reshape(n_b * n_k, 2),
+                        target_sc.reshape(-1), reduction='none').view(n_b, n_k)
+                    m = role_mask_state.view(1, -1)
+                    AIEL_STATE_CLS = (ce_sc * m).sum(dim=-1).mean() / max(
+                        float(role_mask_state.sum()), 1.0)
+                    loss = state_cls_weight * AIEL_STATE_CLS + loss
 
                 # Slot-wise RC-SIBE: state evidence is slot-specific, domain
                 # evidence is sample-level (never the state q).
                 slot_sibe = bool(getattr(cfg.MODEL, 'AIEL_SLOT_SIBE', False))
                 if slot_sibe and q_k is not None:
+                    # Slot-level temperature is decoupled from MODEL.SIBE_TEMP:
+                    # the base RC-SIBE term stays at its original scale while
+                    # tau_s sharpens only the slot-level identity target.
+                    temp_s = float(getattr(cfg.MODEL, 'AIEL_SLOT_TEMP', temp_a))
+                    if temp_s <= 0:
+                        raise ValueError(
+                            "MODEL.AIEL_SLOT_TEMP must be > 0, got {}".format(temp_s))
+                    if temp_s == temp_a:
+                        p_id_s, kl_s_s = p_id_k, kl_s_k
+                    else:
+                        p_id_s = F.softmax(lid_k.detach().float() / temp_s, dim=-1)
+                        kl_s_s = F.kl_div(
+                            F.log_softmax(lsrc_k.float() / temp_s, dim=-1),
+                            p_id_s, reduction='none').sum(dim=-1)
                     rel_s = slot_rel.detach().float().view(1, -1)
                     w_s = q_k.detach().float() * (1.0 - rel_s)
                     w_s = w_s / w_s.mean().clamp_min(1e-6)
-                    AIEL_SLOT_STATE = (kl_s_k * w_s).mean()
+                    AIEL_SLOT_STATE = (kl_s_s * w_s).mean()
                     loss = (float(cfg.MODEL.AIEL_SLOT_STATE_WEIGHT) *
                             AIEL_SLOT_STATE + loss)
                     if ldom_k is not None:
                         kl_d_k = F.kl_div(
-                            F.log_softmax(ldom_k.float() / temp_a, dim=-1),
-                            p_id_k, reduction='none').sum(dim=-1)
+                            F.log_softmax(ldom_k.float() / temp_s, dim=-1),
+                            p_id_s, reduction='none').sum(dim=-1)
                         if q_domain is not None:
                             qd = q_domain.detach().float().unsqueeze(1)
                         else:
@@ -365,8 +464,6 @@ def make_loss(cfg, num_classes):    # modified by gu
 
                 if transport is not None:
                     n_slots = transport.shape[1]
-                    row_err = (transport.sum(dim=-1) -
-                               1.0 / n_slots).abs().mean()
                     n_patch = int(getattr(cfg.MODEL, 'AIEL_NUM_PATCHES', 128))
                     if transport.shape[-1] == n_patch + 1:
                         dust = float(getattr(cfg.MODEL, 'AIEL_DUSTBIN_MASS', 0.0))
@@ -374,9 +471,15 @@ def make_loss(cfg, num_classes):    # modified by gu
                             torch.full((n_patch,), (1.0 - dust) / n_patch,
                                        device=transport.device),
                             torch.tensor([dust], device=transport.device)])
+                        # With a dustbin every slot sends `dust` of its mass
+                        # there, so the expected identity-slot mass is
+                        # (1-dust)/K.
+                        row_target = (1.0 - dust) / n_slots
                     else:
                         b_marg = torch.full((n_patch,), 1.0 / n_patch,
                                             device=transport.device)
+                        row_target = 1.0 / n_slots
+                    row_err = (transport.sum(dim=-1) - row_target).abs().mean()
                     col_err = (transport.sum(dim=-2) - b_marg).abs().mean()
                     p_safe = transport.clamp_min(1e-12)
                     AIEL_OT_ROW = row_err.detach()
@@ -424,6 +527,8 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'aiel_rid': None if AIEL_RID is None else float(AIEL_RID.detach()),
                 'aiel_q_std': None if AIEL_Q_STD is None else float(AIEL_Q_STD),
                 'aiel_align': None if AIEL_ALIGN is None else float(AIEL_ALIGN.detach()),
+                'aiel_orth': None if AIEL_ORTH is None else float(AIEL_ORTH.detach()),
+                'aiel_state_cls': None if AIEL_STATE_CLS is None else float(AIEL_STATE_CLS.detach()),
                 'aiel_slot_state': None if AIEL_SLOT_STATE is None else float(AIEL_SLOT_STATE.detach()),
                 'aiel_slot_domain': None if AIEL_SLOT_DOMAIN is None else float(AIEL_SLOT_DOMAIN.detach()),
                 'ot_row_err': None if AIEL_OT_ROW is None else float(AIEL_OT_ROW),

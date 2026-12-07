@@ -127,7 +127,8 @@ class OTEvidenceRouter(nn.Module):
 
     def __init__(self, dim, num_heads, num_queries, num_patches,
                  h_resolution, w_resolution, eps=0.07, num_iters=7,
-                 dustbin_mass=0.0, use_pos_bias=True):
+                 dustbin_mass=0.0, use_pos_bias=True,
+                 pos_bias_strength=2.0):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError("dim must be divisible by num_heads")
@@ -157,7 +158,7 @@ class OTEvidenceRouter(nn.Module):
                 rows = torch.arange(k * band, (k + 1) * band)
                 cols = torch.arange(w_resolution)
                 idx = (rows[:, None] * w_resolution + cols[None, :]).reshape(-1)
-                bias[k, idx] = 2.0
+                bias[k, idx] = float(pos_bias_strength)
             self.pos_bias = nn.Parameter(bias)
         self.dustbin_score = None
         if self.dustbin_mass > 0:
@@ -326,7 +327,9 @@ class build_transformer(nn.Module):
                     eps=cfg.MODEL.AIEL_OT_EPS,
                     num_iters=cfg.MODEL.AIEL_OT_ITERS,
                     dustbin_mass=cfg.MODEL.AIEL_DUSTBIN_MASS,
-                    use_pos_bias=bool(cfg.MODEL.AIEL_OT_POS_BIAS))
+                    use_pos_bias=bool(cfg.MODEL.AIEL_OT_POS_BIAS),
+                    pos_bias_strength=getattr(
+                        cfg.MODEL, 'AIEL_OT_POS_BIAS_STRENGTH', 2.0))
             else:
                 self.aiel_attn = AielAttention(
                     self.in_planes, n_heads, k_queries,

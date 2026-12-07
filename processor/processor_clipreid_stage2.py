@@ -186,7 +186,7 @@ def do_train_stage2(cfg,
                             "L_id: {}, L_tri: {}, L_i2t: {}, L_scni: {}, L_sibe: {}, "
                             "L_sibes: {}, L_sibed: {}, L_reg: {}, "
                             "L_reg_r: {}/{}/{}, L_regid: {}, id_r: {}/{}/{}, "
-                            "L_aiel: {}, L_adiv: {}, L_anull: {}, L_aalign: {}, L_arid: {}, q_std: {}, "
+                            "L_aiel: {}, L_adiv: {}, L_anull: {}, L_aalign: {}, L_aorth: {}, L_ascls: {}, L_arid: {}, q_std: {}, "
                             "L_sst: {}, L_sdm: {}, ot_r/c/H: {:.4f}/{:.4f}/{:.3f}, "
                             "q_k: {}/{}/{}/{}, "
                             "q: {}, q_r: {}/{}/{}, qd: {}, "
@@ -201,6 +201,8 @@ def do_train_stage2(cfg,
                                     _fmt('sibe_id_r0'), _fmt('sibe_id_r1'), _fmt('sibe_id_r2'),
                                     _fmt('aiel_rc'), _fmt('aiel_div'),
                                     _fmt('aiel_null'), _fmt('aiel_align'),
+                                    _fmt('aiel_orth'),
+                                    _fmt('aiel_state_cls'),
                                     _fmt('aiel_rid'), _fmt('aiel_q_std'),
                                     _fmt('aiel_slot_state'),
                                     _fmt('aiel_slot_domain'),

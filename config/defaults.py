@@ -199,15 +199,28 @@ _C.MODEL.AIEL_OT = False
 _C.MODEL.AIEL_OT_EPS = 0.07
 _C.MODEL.AIEL_OT_ITERS = 7
 _C.MODEL.AIEL_OT_POS_BIAS = True
+_C.MODEL.AIEL_OT_POS_BIAS_STRENGTH = 2.0
 _C.MODEL.AIEL_DUSTBIN_MASS = 0.0
 _C.MODEL.AIEL_NUM_PATCHES = 128
 _C.MODEL.AIEL_SLOT_SIBE = False
 _C.MODEL.AIEL_SLOT_STATE_WEIGHT = 1.0
 _C.MODEL.AIEL_SLOT_DOMAIN_WEIGHT = 0.25
+# Temperature of the slot-level KL only (base SIBE keeps MODEL.SIBE_TEMP).
+# Smaller tau sharpens the identity target and raises the KL magnitude.
+_C.MODEL.AIEL_SLOT_TEMP = 1.0
 # Per-slot identity reliability R_k.  Must be recomputed for OT slots; the
 # old three-region statistics must not be reused.
 _C.MODEL.AIEL_SLOT_RELIABILITY = [0.3, 0.3, 0.3, 0.3]
 _C.MODEL.AIEL_SLOT_RELIABILITY_FILE = ''
+# Functional roles of the K evidence slots: 'id' (identity evidence),
+# 'state' (state/pose/equipment evidence) or 'null' (background).  Empty
+# list keeps every slot neutral (previous behaviour).
+_C.MODEL.AIEL_SLOT_ROLES = []
+_C.MODEL.AIEL_ORTH_WEIGHT = 0.0
+# State-role slots are trained to encode the native state semantics
+# (walk / ride) through the pure state text probes.
+_C.MODEL.AIEL_STATE_SLOT_WEIGHT = 0.0
+_C.MODEL.AIEL_STATE_SLOT_TEMP = 0.07
 _C.MODEL.AIEL_DOMAIN_SENS = [1.0, 1.0, 1.0, 1.0]
 _C.MODEL.AIEL_FUSION_LOSS = True
 _C.MODEL.AIEL_RETRIEVAL = True
