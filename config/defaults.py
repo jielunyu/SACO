@@ -190,6 +190,12 @@ _C.MODEL.AIEL_POS_INIT = False
 # feature of its horizontal band on a few training batches.
 _C.MODEL.AIEL_DATA_INIT = False
 _C.MODEL.AIEL_DATA_INIT_BATCHES = 4
+# 'bands' (horizontal bands, positional), 'kmeans' (cluster prototypes,
+# position-free) or 'global' (all-query mean, position-free).
+_C.MODEL.AIEL_DATA_INIT_MODE = 'bands'
+# Data init overwrites restored query parameters; skip it when resuming a
+# Stage-2 run unless this is explicitly enabled.
+_C.MODEL.AIEL_DATA_INIT_FORCE = False
 # Lightweight per-query identity supervision.
 _C.MODEL.AIEL_REGION_ID_WEIGHT = 0.0
 # ---------------------------------------------------------------------------
@@ -232,6 +238,39 @@ _C.MODEL.AIEL_RETRIEVAL_MODE = 'fused'
 _C.MODEL.AIEL_QUERY_RELIABILITY = [0.2429, 0.3109, 0.3091, 0.3109]
 _C.MODEL.AIEL_Q_MU = [0.0248, 0.0155, 0.0060, 0.0155]
 _C.MODEL.AIEL_Q_TAU = [0.0338, 0.0325, 0.0234, 0.0325]
+# Slot-side dustbin: AIEL_DUSTBIN_MASS is the total mass of the reject row.
+# 'text' computes a per-patch reject logit from frozen CLIP text concepts
+# (background / bicycle / road / ...); 'none' disables the dustbin even when
+# the mass is positive, instead of silently falling back to a scalar bias.
+_C.MODEL.AIEL_REJECT_MODE = 'text'
+_C.MODEL.AIEL_REJECT_TEXTS = [
+    'a background scene',
+    'a road surface',
+    'a bicycle',
+    'a motorcycle',
+    'a car',
+    'a sidewalk',
+    'a wall',
+    'trees and vegetation',
+]
+_C.MODEL.AIEL_REJECT_CENTER = 0.22
+_C.MODEL.AIEL_REJECT_TEMP = 0.05
+# Calibration for the frozen-teacher per-patch state evidence.
+_C.MODEL.AIEL_PATCH_STATE_CENTER = 0.0
+_C.MODEL.AIEL_PATCH_STATE_TEMP = 0.05
+# Slot-level state evidence q_k is aggregated from the frozen teacher through
+# the OT assignment ('teacher') or from the student slots ('student').
+_C.MODEL.AIEL_SLOT_Q_SOURCE = 'teacher'
+# Add a zero-initialised slot residual to the 512-D retrieval feature so the
+# OT slots are not a dead branch when all auxiliary losses are off.
+_C.MODEL.AIEL_SLOT_RESIDUAL = False
+# Non-zero gate + zero projection: the descriptor is unchanged at init, but the
+# projection receives gradient immediately (a zero gate would deadlock it).
+_C.MODEL.AIEL_SLOT_RESIDUAL_INIT = 0.1
+# Diagnostics: anchor variation ratio / gradient ratio (0 disables gradient
+# diagnostics, otherwise compute every N iterations).
+_C.MODEL.AIEL_ANCHOR_DIAG = True
+_C.MODEL.AIEL_GRAD_DIAG_PERIOD = 0
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'

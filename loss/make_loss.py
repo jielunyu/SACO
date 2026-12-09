@@ -76,6 +76,7 @@ def make_loss(cfg, num_classes):    # modified by gu
                       region_logits=None, aiel=None):
             # ``i2tscore``     : image-text logits with the ID-only anchor
             # ``i2tscore_src`` : image-text logits with the source-bias anchor
+            loss_func._diag_step = getattr(loss_func, '_diag_step', 0) + 1
             if isinstance(score, list):
                 ID_LOSS = sum(xent(scor, target) for scor in score)
             else:
@@ -92,6 +93,9 @@ def make_loss(cfg, num_classes):    # modified by gu
             if i2tscore is not None:
                 I2TLOSS = xent(i2tscore, target)
                 loss = cfg.MODEL.I2T_LOSS_WEIGHT * I2TLOSS + loss
+            # Snapshot of the pure ReID objective, used by the gradient
+            # diagnostic below (before any auxiliary term is added).
+            BASE_REID_LOSS = loss
 
             SIBE_LOSS = None
             SIBE_STATE_LOSS = None
@@ -239,6 +243,7 @@ def make_loss(cfg, num_classes):    # modified by gu
             AIEL_ALIGN = None
             AIEL_ORTH = None
             AIEL_STATE_CLS = None
+            AIEL_STATE_DIR_STD = None
             if aiel is not None and getattr(cfg.MODEL, 'AIEL', False):
                 if len(aiel) >= 10:
                     (lid_k, lsrc_k, ldom_k, q_k, rel_k, attn_k,
@@ -276,6 +281,12 @@ def make_loss(cfg, num_classes):    # modified by gu
                 AIEL_OT_ROW = None
                 AIEL_OT_COL = None
                 AIEL_OT_ENT = None
+                AIEL_OT_KEEP = None
+                AIEL_OT_EFF = None
+                AIEL_GRAD_RATIO = None
+                AIEL_STATE_DIR_STD = None
+                if len(aiel) >= 17 and aiel[16] is not None:
+                    AIEL_STATE_DIR_STD = aiel[16].detach()
                 temp_a = float(getattr(cfg.MODEL, 'SIBE_TEMP', 1.0))
                 if temp_a <= 0:
                     raise ValueError("MODEL.SIBE_TEMP must be > 0, got {}".format(temp_a))
@@ -353,8 +364,9 @@ def make_loss(cfg, num_classes):    # modified by gu
                         ce_k = nll
                     if role_mask_id is not None:
                         # Identity supervision only on identity-role slots.
+                        ce_k2 = ce_k.view(n_b, n_k)
                         m = role_mask_id.view(1, -1)
-                        AIEL_RID = (ce_k * m).sum(dim=-1).mean() / max(
+                        AIEL_RID = (ce_k2 * m).sum(dim=-1).mean() / max(
                             float(role_mask_id.sum()), 1.0)
                     else:
                         AIEL_RID = ce_k.mean()
@@ -441,8 +453,12 @@ def make_loss(cfg, num_classes):    # modified by gu
                             F.log_softmax(lsrc_k.float() / temp_s, dim=-1),
                             p_id_s, reduction='none').sum(dim=-1)
                     rel_s = slot_rel.detach().float().view(1, -1)
-                    w_s = q_k.detach().float() * (1.0 - rel_s)
-                    w_s = w_s / w_s.mean().clamp_min(1e-6)
+                    prior_s = 1.0 - rel_s
+                    prior_s = prior_s / prior_s.mean().clamp_min(1e-6)
+                    # Keep the absolute level of the state gate q: batches
+                    # with weak state evidence should receive a weaker
+                    # constraint, which normalising the full product erased.
+                    w_s = q_k.detach().float() * prior_s
                     AIEL_SLOT_STATE = (kl_s_s * w_s).mean()
                     loss = (float(cfg.MODEL.AIEL_SLOT_STATE_WEIGHT) *
                             AIEL_SLOT_STATE + loss)
@@ -456,36 +472,79 @@ def make_loss(cfg, num_classes):    # modified by gu
                             qd = torch.ones_like(kl_d_k)
                         ds = (domain_sens.detach().float().view(1, -1)
                               if domain_sens is not None else 1.0)
-                        w_d = qd * ds * (1.0 - rel_s)
-                        w_d = w_d / w_d.mean().clamp_min(1e-6)
+                        prior_d = ds * (1.0 - rel_s)
+                        prior_d = prior_d / prior_d.mean().clamp_min(1e-6)
+                        w_d = qd * prior_d
                         AIEL_SLOT_DOMAIN = (kl_d_k * w_d).mean()
                         loss = (float(cfg.MODEL.AIEL_SLOT_DOMAIN_WEIGHT) *
                                 AIEL_SLOT_DOMAIN + loss)
 
                 if transport is not None:
-                    n_slots = transport.shape[1]
-                    n_patch = int(getattr(cfg.MODEL, 'AIEL_NUM_PATCHES', 128))
-                    if transport.shape[-1] == n_patch + 1:
-                        dust = float(getattr(cfg.MODEL, 'AIEL_DUSTBIN_MASS', 0.0))
-                        b_marg = torch.cat([
-                            torch.full((n_patch,), (1.0 - dust) / n_patch,
-                                       device=transport.device),
-                            torch.tensor([dust], device=transport.device)])
-                        # With a dustbin every slot sends `dust` of its mass
-                        # there, so the expected identity-slot mass is
-                        # (1-dust)/K.
-                        row_target = (1.0 - dust) / n_slots
+                    n_rows = transport.shape[1]
+                    n_patch = transport.shape[-1]
+                    dust = float(getattr(
+                        cfg.MODEL, 'AIEL_DUSTBIN_MASS', 0.0))
+                    k_slots = int(getattr(
+                        cfg.MODEL, 'AIEL_NUM_QUERIES', n_rows))
+                    # Slot-side dustbin: the transport has K+1 rows, with the
+                    # reject row carrying rho and every evidence row
+                    # (1-rho)/K.  Without a dustbin every row carries 1/K.
+                    if dust > 0 and n_rows == k_slots + 1:
+                        row_target = torch.cat([
+                            torch.full((k_slots,), (1.0 - dust) / k_slots,
+                                       device=transport.device,
+                                       dtype=transport.dtype),
+                            transport.new_tensor([dust])])
                     else:
-                        b_marg = torch.full((n_patch,), 1.0 / n_patch,
-                                            device=transport.device)
-                        row_target = 1.0 / n_slots
+                        row_target = torch.full(
+                            (n_rows,), 1.0 / n_rows,
+                            device=transport.device,
+                            dtype=transport.dtype)
+                    col_target = torch.full(
+                        (n_patch,), 1.0 / n_patch,
+                        device=transport.device, dtype=transport.dtype)
                     row_err = (transport.sum(dim=-1) - row_target).abs().mean()
-                    col_err = (transport.sum(dim=-2) - b_marg).abs().mean()
+                    col_err = (transport.sum(dim=-2) - col_target).abs().mean()
+                    p_valid = transport[:, :k_slots]
+                    AIEL_OT_KEEP = p_valid.sum(dim=-1).mean()
+                    a_norm = p_valid / p_valid.sum(
+                        dim=-1, keepdim=True).clamp_min(1e-6)
+                    # Inverse participation ratio: how many patches each slot
+                    # effectively uses (128 = uniform, 1 = one patch).
+                    AIEL_OT_EFF = (1.0 / a_norm.pow(2).sum(dim=-1).clamp_min(1e-12)
+                                   ).mean()
                     p_safe = transport.clamp_min(1e-12)
                     AIEL_OT_ROW = row_err.detach()
                     AIEL_OT_COL = col_err.detach()
                     AIEL_OT_ENT = (-(p_safe * p_safe.log()).sum(dim=-1)
                                    ).mean().detach()
+
+                # Gradient diagnostic: is Slot-SIBE actually influencing the
+                # shared trunk compared with the ReID objective?  Computed on
+                # the shared ViT token output, every AIEL_GRAD_DIAG_PERIOD
+                # iterations (0 disables it), never on every step.
+                AIEL_GRAD_RATIO = None
+                grad_period = int(getattr(
+                    cfg.MODEL, 'AIEL_GRAD_DIAG_PERIOD', 0))
+                if (grad_period > 0 and AIEL_SLOT_STATE is not None and
+                        aiel is not None and len(aiel) >= 16):
+                    if loss_func._diag_step % grad_period == 0:
+                        raw_tokens = aiel[15]
+                        try:
+                            sst_term = (float(cfg.MODEL.AIEL_SLOT_STATE_WEIGHT) *
+                                        AIEL_SLOT_STATE)
+                            g_sst = torch.autograd.grad(
+                                sst_term, raw_tokens, retain_graph=True,
+                                allow_unused=True)[0]
+                            g_reid = torch.autograd.grad(
+                                BASE_REID_LOSS, raw_tokens, retain_graph=True,
+                                allow_unused=True)[0]
+                            if g_sst is not None and g_reid is not None:
+                                AIEL_GRAD_RATIO = float(
+                                    g_sst.norm() /
+                                    (g_reid.norm() + 1e-8))
+                        except RuntimeError:
+                            AIEL_GRAD_RATIO = None
 
             PERTURB_KL_LOSS = None
             if perturb_score is not None:
@@ -534,6 +593,12 @@ def make_loss(cfg, num_classes):    # modified by gu
                 'ot_row_err': None if AIEL_OT_ROW is None else float(AIEL_OT_ROW),
                 'ot_col_err': None if AIEL_OT_COL is None else float(AIEL_OT_COL),
                 'ot_entropy': None if AIEL_OT_ENT is None else float(AIEL_OT_ENT),
+                'ot_keep': None if AIEL_OT_KEEP is None else float(AIEL_OT_KEEP),
+                'ot_eff': None if AIEL_OT_EFF is None else float(AIEL_OT_EFF),
+                'aiel_grad_ratio': (None if AIEL_GRAD_RATIO is None
+                                    else float(AIEL_GRAD_RATIO)),
+                'aiel_state_dir_std': (None if AIEL_STATE_DIR_STD is None
+                                       else float(AIEL_STATE_DIR_STD)),
             }
             if AIEL_RID_PARTS is not None:
                 for k, val in enumerate(AIEL_RID_PARTS.tolist()):

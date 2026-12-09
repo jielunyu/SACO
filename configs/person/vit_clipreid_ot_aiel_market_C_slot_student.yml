@@ -1,0 +1,155 @@
+MODEL:
+  PRETRAIN_CHOICE: 'imagenet'
+  METRIC_LOSS_TYPE: 'triplet'
+  IF_LABELSMOOTH: 'on'
+  IF_WITH_CENTER: 'no'
+  NAME: 'ViT-B-16'
+  STRIDE_SIZE: [16, 16]
+  ID_LOSS_WEIGHT : 0.25
+  TRIPLET_LOSS_WEIGHT : 1.0
+  I2T_LOSS_WEIGHT : 1.0
+  # ------------------------------------------------------------------
+  # SIBE: source-intrinsic bias erasure (text-level, full image stream)
+  # ------------------------------------------------------------------
+  SCNI: False
+  SCIES: False
+  PERTURB_STREAM: False
+  SIBE: True
+  SIBE_LOSS_WEIGHT: 1.0
+  SIBE_TEMP: 1.0
+  SIBE_DOMAIN_TEXT: 'in surveillance environment'
+  SIBE_FACTORIZED: True
+  SIBE_RC: True
+  SIBE_RC_RELIABILITY: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/scies_reliability/market_region_reliability_512.pt'
+  SIBE_RC_MU: [0.0248, 0.0155, 0.0060]
+  SIBE_RC_TAU: [0.0338, 0.0325, 0.0234]
+  SIBE_REGION_LOSS: False
+  SIBE_REGION_WEIGHT: 1.0
+  SIBE_REGION_DOMAIN_LOSS: False
+  SIBE_REGION_STATE_WEIGHT: 1.0
+  SIBE_REGION_DOMAIN_WEIGHT: 0.0
+  SIBE_WEAK_VIEW: True
+  # ------------------------------------------------------------------
+  # OT-AIEL: Sinkhorn evidence routing + slot-wise RC-SIBE.
+  # Experiment C: B + partial OT with a dustbin for background/vehicle
+  # patches, softer entropy and more Sinkhorn iterations.
+  # ------------------------------------------------------------------
+  AIEL: True
+  AIEL_OT: True
+  AIEL_OT_EPS: 0.10
+  AIEL_OT_ITERS: 20
+  AIEL_OT_POS_BIAS: False
+  AIEL_OT_POS_BIAS_STRENGTH: 2.0
+  AIEL_DUSTBIN_MASS: 0.10
+  AIEL_REJECT_MODE: 'text'
+  AIEL_SLOT_Q_SOURCE: 'student'
+  AIEL_SLOT_RESIDUAL: False
+  AIEL_GRAD_DIAG_PERIOD: 50
+  AIEL_NUM_QUERIES: 4
+  AIEL_NUM_HEADS: 8
+  AIEL_NUM_PATCHES: 128
+  # Legacy AIEL auxiliary losses are disabled for OT-AIEL.
+  AIEL_RC_WEIGHT: 0.0
+  AIEL_DOMAIN_WEIGHT: 0.0
+  AIEL_DIVERSITY_WEIGHT: 0.0
+  AIEL_DIV_MARGIN: 0.3
+  AIEL_NULL_WEIGHT: 0.0
+  AIEL_ALIGN_WEIGHT: 0.0
+  AIEL_REGION_ID_WEIGHT: 0.0
+  # Slot-wise RC-SIBE at its O5 scale.
+  AIEL_SLOT_SIBE: True
+  AIEL_SLOT_STATE_WEIGHT: 1.0
+  AIEL_SLOT_DOMAIN_WEIGHT: 0.25
+  AIEL_SLOT_RELIABILITY: [0.3, 0.3, 0.3, 0.3]
+  AIEL_SLOT_RELIABILITY_FILE: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/ot_aiel_market_C_warmup/slot_reliability.pt'
+  AIEL_DOMAIN_SENS: [1.0, 1.0, 1.0, 1.0]
+  AIEL_QUERY_RELIABILITY: [0.3, 0.3, 0.3, 0.3]
+  AIEL_Q_MU: [-0.0315, -0.0270, -0.0199, -0.0174]
+  AIEL_Q_TAU: [0.0173, 0.0168, 0.0182, 0.0178]
+  AIEL_FUSION_LOSS: False
+  AIEL_RETRIEVAL: True
+  AIEL_RETRIEVAL_MODE: 'global'
+  # Use data-dependent query init only (do not stack pos-init).
+  AIEL_POS_INIT: False
+  AIEL_DATA_INIT: True
+  AIEL_DATA_INIT_BATCHES: 4
+  AIEL_DATA_INIT_MODE: 'kmeans'
+  SIBE_STATE_WEIGHT: 1.0
+  SIBE_DOMAIN_WEIGHT: 1.0
+  SIBE_Q_DOMAIN: True
+  SIBE_Q_DOMAIN_TEXT: 'a surveillance camera background'
+  SIBE_Q_DOMAIN_CENTER: 0.226
+  SIBE_Q_DOMAIN_TEMP: 0.015
+  SIBE_PATCH_SHUFFLE: False
+  SIBE_USE_Q: True
+  SIBE_Q_TEXT: "a person's legs walking"
+  SIBE_Q_CENTER: 0.30
+  SIBE_Q_TEMP: 0.02
+  NATIVE_STATE: 'walk'
+  STATE_WALK_TEXT: 'walking on foot'
+  STATE_RIDE_TEXT: 'riding a bicycle'
+
+INPUT:
+  SIZE_TRAIN: [256, 128]
+  SIZE_TEST: [256, 128]
+  PROB: 0.5 # random horizontal flip
+  RE_PROB: 0.5 # random erasing
+  PADDING: 10
+  PIXEL_MEAN: [0.5, 0.5, 0.5]
+  PIXEL_STD: [0.5, 0.5, 0.5]
+
+DATALOADER:
+  SAMPLER: 'softmax_triplet'
+  NUM_INSTANCE: 4
+  NUM_WORKERS: 8
+
+SOLVER:
+  STAGE1:
+    IMS_PER_BATCH: 64
+    OPTIMIZER_NAME: "Adam"
+    BASE_LR: 0.00035
+    WARMUP_LR_INIT: 0.00001
+    LR_MIN: 1e-6
+    WARMUP_METHOD: 'linear'
+    WEIGHT_DECAY:  1e-4
+    WEIGHT_DECAY_BIAS: 1e-4
+    MAX_EPOCHS: 120
+    CHECKPOINT_PERIOD: 60
+    LOG_PERIOD: 50
+    WARMUP_EPOCHS: 5
+
+  STAGE2:
+    IMS_PER_BATCH: 64
+    OPTIMIZER_NAME: "Adam"
+    BASE_LR: 0.000005
+    WARMUP_METHOD: 'linear'
+    WARMUP_ITERS: 10
+    WARMUP_FACTOR: 0.1
+    WEIGHT_DECAY:  0.0001
+    WEIGHT_DECAY_BIAS: 0.0001
+    LARGE_FC_LR: False
+    MAX_EPOCHS: 60
+    CHECKPOINT_PERIOD: 5
+    LOG_PERIOD: 50
+    EVAL_PERIOD: 10
+    BIAS_LR_FACTOR: 2
+
+    STEPS: [30, 50]
+    GAMMA: 0.1
+
+TEST:
+  EVAL: True
+  IMS_PER_BATCH: 64
+  RE_RANKING: False
+  WEIGHT: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/ot_aiel_market_C_slot_student/ViT-B-16_60.pth'
+  NECK_FEAT: 'before'
+  FEAT_NORM: 'yes'
+
+DATASETS:
+  NAMES: 'market1501'
+  ROOT_DIR: '/mnt/sda/yjl/ReID/data'
+OUTPUT_DIR: '/mnt/sda/yjl/ReID/CLIP-ReID/SACO/output2/ot_aiel_market_C_slot_student'
+
+# CUDA_VISIBLE_DEVICES=3 python train_clipreid.py --config_file configs/person/vit_clipreid_ot_aiel_market_A_nofusion.yml \
+#   SOLVER.STAGE2.RESUME_WEIGHT output2/ot_aiel_market_o1_warmup/ViT-B-16_10.pth \
+#   SOLVER.STAGE2.START_EPOCH 11 DATALOADER.NUM_WORKERS 8

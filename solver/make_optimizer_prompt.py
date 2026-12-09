@@ -45,6 +45,12 @@ def make_optimizer_2stage(cfg, model, center_criterion):
             # Randomly initialised decoder: give it a larger step than the
             # CLIP trunk without changing the trunk's learning rate.
             lr = cfg.SOLVER.STAGE2.BASE_LR * cfg.SOLVER.STAGE2.AIEL_LR_MULT
+        if "aiel_res_" in key:
+            # Zero-initialised residual gate: with the default L2 weight decay
+            # Adam's update is dominated by the decay term while the residual
+            # is still near zero, which shrinks the projection to zero and
+            # permanently kills the branch.
+            weight_decay = 0.0
         
         params += [{"params": [value], "lr": lr, "weight_decay": weight_decay}]
         keys += [key]

@@ -160,11 +160,12 @@ class OTEvidenceRouter(nn.Module):
                 idx = (rows[:, None] * w_resolution + cols[None, :]).reshape(-1)
                 bias[k, idx] = float(pos_bias_strength)
             self.pos_bias = nn.Parameter(bias)
+        # No constant dustbin parameter: the reject row is driven by per-patch
+        # evidence (see forward).  Old checkpoints containing this key are
+        # loaded with the key skipped.
         self.dustbin_score = None
-        if self.dustbin_mass > 0:
-            self.dustbin_score = nn.Parameter(torch.zeros(1))
 
-    def forward(self, queries, patch):
+    def forward(self, queries, patch, reject_logits=None):
         b, n, _ = patch.shape
         k_slots = self.num_queries
         q = self.q_proj(queries).reshape(
@@ -179,25 +180,40 @@ class OTEvidenceRouter(nn.Module):
         if self.pos_bias is not None:
             scores = scores + self.pos_bias.view(1, k_slots, n)
 
+        # Slot-side dustbin: an extra *row* competes with the K evidence slots
+        # for every patch.  A patch-side dustbin (the previous implementation)
+        # only gave every slot a content-free virtual input and, with a shared
+        # scalar score, could not change the optimal assignment at all.
         if self.dustbin_mass > 0:
-            bin_score = self.dustbin_score.view(1, 1, 1).expand(b, k_slots, 1)
-            scores_aug = torch.cat([scores, bin_score], dim=-1)
-            patch_mass = (1.0 - self.dustbin_mass) / n
-            b_marg = torch.cat([
-                torch.full((n,), patch_mass, device=scores.device,
-                           dtype=scores.dtype),
-                torch.tensor([self.dustbin_mass], device=scores.device,
-                             dtype=scores.dtype)])
-        else:
-            scores_aug = scores
+            if reject_logits is None:
+                raise ValueError(
+                    "AIEL_DUSTBIN_MASS > 0 requires per-patch reject logits; "
+                    "set AIEL_REJECT_MODE='text' or disable the dustbin")
+            reject_logits = reject_logits.to(scores.dtype)
+            scores_aug = torch.cat([scores, reject_logits.unsqueeze(1)], dim=1)
+            a_marg = torch.cat([
+                torch.full((k_slots,), (1.0 - self.dustbin_mass) / k_slots,
+                           device=scores.device, dtype=scores.dtype),
+                scores.new_tensor([self.dustbin_mass]),
+            ])
             b_marg = torch.full((n,), 1.0 / n, device=scores.device,
                                 dtype=scores.dtype)
-        a_marg = torch.full((k_slots,), 1.0 / k_slots, device=scores.device,
-                            dtype=scores.dtype)
+        else:
+            scores_aug = scores
+            a_marg = torch.full((k_slots,), 1.0 / k_slots, device=scores.device,
+                                dtype=scores.dtype)
+            b_marg = torch.full((n,), 1.0 / n, device=scores.device,
+                                dtype=scores.dtype)
         transport = _sinkhorn_log(scores_aug, a_marg, b_marg,
                                   self.eps, self.num_iters)
-        assignment = transport[..., :n] * k_slots
-        out = torch.einsum('bkn,bhnd->bhkd', assignment, v)
+        # Drop the reject row; every accepted row is normalised by its own
+        # retained mass so the feature scale is independent of how much the
+        # slot rejects.
+        p_valid = transport[:, :k_slots, :]
+        assignment = p_valid / p_valid.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        # out is [B, H, K, D]; normalise each slot by its retained mass.
+        mass = assignment.sum(dim=-1).clamp_min(1e-6).unsqueeze(1).unsqueeze(-1)
+        out = torch.einsum('bkn,bhnd->bhkd', assignment, v) / mass
         out = out.transpose(1, 2).reshape(b, k_slots, self.dim)
         return self.out_proj(out.to(patch.dtype)), assignment, transport
 
@@ -307,6 +323,8 @@ class build_transformer(nn.Module):
         # for state/domain semantic matching.
         # ------------------------------------------------------------------
         self.use_aiel = bool(getattr(cfg.MODEL, 'AIEL', False))
+        self.aiel_data_init_mode = str(
+            getattr(cfg.MODEL, 'AIEL_DATA_INIT_MODE', 'bands'))
         if self.use_aiel:
             if self.model_name != 'ViT-B-16':
                 raise ValueError("AIEL currently supports ViT-B-16 only")
@@ -319,6 +337,22 @@ class build_transformer(nn.Module):
             self.aiel_queries = nn.Parameter(torch.empty(k_queries, self.in_planes))
             trunc_normal_(self.aiel_queries, std=0.02)
             self.aiel_ot = bool(getattr(cfg.MODEL, 'AIEL_OT', False))
+            self.aiel_dustbin_mass = float(
+                getattr(cfg.MODEL, 'AIEL_DUSTBIN_MASS', 0.0))
+            self.aiel_reject_mode = str(
+                getattr(cfg.MODEL, 'AIEL_REJECT_MODE', 'none')).lower()
+            if self.aiel_ot and self.aiel_dustbin_mass > 0:
+                if self.aiel_reject_mode != 'text':
+                    raise ValueError(
+                        "AIEL_DUSTBIN_MASS > 0 requires AIEL_REJECT_MODE='text' "
+                        "(a constant dustbin score cannot change the OT plan)")
+                with torch.no_grad():
+                    reject_ids = clip.tokenize(
+                        list(cfg.MODEL.AIEL_REJECT_TEXTS)).cuda()
+                    reject_feat = clip_model.encode_text(reject_ids)
+                self.register_buffer(
+                    'aiel_reject_text', reject_feat.float().detach(),
+                    persistent=False)
             if self.aiel_ot:
                 self.aiel_attn = OTEvidenceRouter(
                     self.in_planes, n_heads, k_queries,
@@ -326,7 +360,7 @@ class build_transformer(nn.Module):
                     self.h_resolution, self.w_resolution,
                     eps=cfg.MODEL.AIEL_OT_EPS,
                     num_iters=cfg.MODEL.AIEL_OT_ITERS,
-                    dustbin_mass=cfg.MODEL.AIEL_DUSTBIN_MASS,
+                    dustbin_mass=self.aiel_dustbin_mass,
                     use_pos_bias=bool(cfg.MODEL.AIEL_OT_POS_BIAS),
                     pos_bias_strength=getattr(
                         cfg.MODEL, 'AIEL_OT_POS_BIAS_STRENGTH', 2.0))
@@ -335,6 +369,20 @@ class build_transformer(nn.Module):
                     self.in_planes, n_heads, k_queries,
                     self.h_resolution * self.w_resolution,
                     self.h_resolution, self.w_resolution)
+            self.aiel_reject_center = float(
+                getattr(cfg.MODEL, 'AIEL_REJECT_CENTER', 0.22))
+            self.aiel_reject_temp = float(
+                getattr(cfg.MODEL, 'AIEL_REJECT_TEMP', 0.05))
+            if self.aiel_reject_temp <= 0:
+                raise ValueError("MODEL.AIEL_REJECT_TEMP must be > 0")
+            self.aiel_patch_state_center = float(
+                getattr(cfg.MODEL, 'AIEL_PATCH_STATE_CENTER', 0.0))
+            self.aiel_patch_state_temp = float(
+                getattr(cfg.MODEL, 'AIEL_PATCH_STATE_TEMP', 0.05))
+            if self.aiel_patch_state_temp <= 0:
+                raise ValueError("MODEL.AIEL_PATCH_STATE_TEMP must be > 0")
+            self.aiel_slot_q_source = str(
+                getattr(cfg.MODEL, 'AIEL_SLOT_Q_SOURCE', 'teacher')).lower()
             self.aiel_norm1 = nn.LayerNorm(self.in_planes)
             self.aiel_norm2 = nn.LayerNorm(self.in_planes)
             self.aiel_ffn = nn.Sequential(
@@ -378,6 +426,25 @@ class build_transformer(nn.Module):
             self.aiel_retrieval = bool(cfg.MODEL.AIEL_RETRIEVAL)
             self.aiel_retrieval_mode = str(
                 getattr(cfg.MODEL, 'AIEL_RETRIEVAL_MODE', 'fused'))
+            # Zero-initialised residual that lets the OT slots enter the
+            # retrieval descriptor even when all auxiliary slot losses are off.
+            # At initialisation the model is bit-identical to the global
+            # descriptor, so the branch can only help once it is trained.
+            self.aiel_slot_residual = bool(
+                getattr(cfg.MODEL, 'AIEL_SLOT_RESIDUAL', False))
+            # Always construct the residual so that enabling it does not shift
+            # the RNG stream of the remaining parameter initialisation (which
+            # would confound the ablation with a different initial model).
+            self.aiel_res_proj = nn.Linear(
+                self.in_planes_proj, self.in_planes_proj)
+            # Zero projection + non-zero gate: the residual is exactly
+            # zero at initialisation (the descriptor is unchanged), but the
+            # projection immediately receives a non-zero gradient through
+            # the gate.  With both at zero the branch can never start.
+            nn.init.zeros_(self.aiel_res_proj.weight)
+            nn.init.zeros_(self.aiel_res_proj.bias)
+            self.aiel_res_scale = nn.Parameter(torch.tensor(
+                float(getattr(cfg.MODEL, 'AIEL_SLOT_RESIDUAL_INIT', 0.1))))
             if self.aiel_fusion_loss:
                 self.aiel_fusion_proj = nn.Linear(
                     self.in_planes_proj * (k_queries + 1), self.in_planes_proj)
@@ -391,7 +458,8 @@ class build_transformer(nn.Module):
             self.aiel_null_weight = float(getattr(cfg.MODEL, 'AIEL_NULL_WEIGHT', 0.0))
             self.aiel_slot_sibe = bool(
                 getattr(cfg.MODEL, 'AIEL_SLOT_SIBE', False))
-            if self.aiel_null_weight > 0 or self.aiel_slot_sibe:
+            if (self.aiel_null_weight > 0 or self.aiel_slot_sibe or
+                    (self.aiel_ot and self.aiel_dustbin_mass > 0)):
                 with torch.no_grad():
                     walk_ids = clip.tokenize(cfg.MODEL.AIEL_NULL_WALK_TEXT).cuda()
                     ride_ids = clip.tokenize(cfg.MODEL.AIEL_NULL_RIDE_TEXT).cuda()
@@ -441,10 +509,17 @@ class build_transformer(nn.Module):
         self.register_buffer("text_features_src", torch.zeros(num_classes, self.in_planes_proj))
         self.register_buffer("text_features_domain", torch.zeros(num_classes, self.in_planes_proj))
         self._text_features_ready = False
+        self.aiel_anchor_diag = bool(
+            getattr(cfg.MODEL, 'AIEL_ANCHOR_DIAG', True))
 
-        if self.use_sibe_q:
-            # q must come from the frozen Stage-1/CLIP encoder, not from the
-            # student encoder that is being adapted in Stage 2.
+        need_teacher = (
+            self.use_sibe_q or
+            (self.use_aiel and self.aiel_ot and self.aiel_dustbin_mass > 0) or
+            (self.use_aiel and self.aiel_slot_sibe and
+             self.aiel_slot_q_source == 'teacher'))
+        if need_teacher:
+            # q / patch evidence must come from the frozen Stage-1/CLIP
+            # encoder, not from the student encoder being adapted.
             import copy as _copy
             q_enc = _copy.deepcopy(self.image_encoder)
             for p in q_enc.parameters():
@@ -455,6 +530,7 @@ class build_transformer(nn.Module):
             # from state_dict to keep checkpoints the same size as before.
             self.sibe_q_encoder = q_enc
             self._register_state_dict_hook(self._strip_q_encoder_state)
+        if self.use_sibe_q:
             with torch.no_grad():
                 q_text = clip_model.encode_text(
                     clip.tokenize(cfg.MODEL.SIBE_Q_TEXT).cuda())
@@ -544,53 +620,107 @@ class build_transformer(nn.Module):
             teacher.eval()
         return self
 
-    def _aiel_regions(self, image_features):
+    def _aiel_regions(self, image_features, reject_logits=None,
+                      patch_state=None):
         """K query slots aggregated from the final ViT patch tokens."""
         patch = image_features[:, 1:]
         queries = self.aiel_queries.to(patch.dtype).unsqueeze(0).expand(
             patch.shape[0], -1, -1)
         if self.aiel_ot:
-            attn_out, attn_w, transport = self.aiel_attn(queries, patch)
+            attn_out, attn_w, transport = self.aiel_attn(
+                queries, patch, reject_logits=reject_logits)
         else:
             attn_out, attn_w = self.aiel_attn(queries, patch)
             transport = None
         hidden = self.aiel_norm1(queries + attn_out)
         hidden = self.aiel_norm2(hidden + self.aiel_ffn(hidden))
         region_proj = hidden @ self.image_encoder.proj.to(hidden.dtype)
-        return hidden, region_proj, attn_w, transport
+        # Slot-level state evidence aggregated through the OT plan:
+        # q_k = sum_i P_ki p_i / sum_i P_ki, with p_i produced by the frozen
+        # teacher.  This keeps the risk estimator independent of the student
+        # slot features.
+        slot_q = None
+        if transport is not None and patch_state is not None:
+            with torch.no_grad():
+                p_i = patch_state.detach().float()
+                w = attn_w.detach().float()
+                slot_q = ((w * p_i.unsqueeze(1)).sum(dim=-1) /
+                          w.sum(dim=-1).clamp_min(1e-6))
+        return hidden, region_proj, attn_w, transport, slot_q
 
     @torch.no_grad()
     def init_aiel_queries_from_loader(self, loader, device, n_batches=4):
-        """Initialise each query from the mean patch feature of its band.
+        """Initialise the K evidence queries from real patch statistics.
 
-        i.i.d. or positional initialisation leaves the softmax attention
-        nearly uniform, so all queries extract the same global average.
-        Using real patch statistics breaks that symmetry from step 1.
+        mode='bands'  : mean patch feature of each horizontal band (positional)
+        mode='kmeans' : K-means prototypes of patch features (position-free)
+        mode='global' : the global patch mean for every query (position-free)
         """
         if not self.use_aiel or n_batches <= 0:
             return
+        mode = str(getattr(self, 'aiel_data_init_mode', 'bands'))
         was_training = self.training
         self.image_encoder.eval()
-        sums = None
-        count = 0
+        collected = []
         for step, batch in enumerate(loader):
             if step >= n_batches:
                 break
             img = batch[1].to(device) if len(batch) >= 2 else batch[0].to(device)
             _, features, _ = self.image_encoder(img)
             patch = features[:, 1:].float()
-            grid = patch.reshape(
-                patch.shape[0], self.image_encoder.h_resolution,
-                self.image_encoder.w_resolution, patch.shape[-1])
-            bands = torch.chunk(grid, self.aiel_num_queries, dim=1)
-            means = torch.stack([b.mean(dim=(0, 1, 2)) for b in bands])
-            sums = means if sums is None else sums + means
-            count += 1
-        if count:
-            prior = sums / count
-            noise = 0.05 * prior.std() * torch.randn_like(prior)
-            self.aiel_queries.data.copy_(prior + noise)
+            if mode == 'bands':
+                grid = patch.reshape(
+                    patch.shape[0], self.image_encoder.h_resolution,
+                    self.image_encoder.w_resolution, patch.shape[-1])
+                bands = torch.chunk(grid, self.aiel_num_queries, dim=1)
+                means = torch.stack([b.mean(dim=(0, 1, 2)) for b in bands])
+                collected.append(means)
+            else:
+                collected.append(patch.reshape(-1, patch.shape[-1]))
+        if not collected:
+            self.train(was_training)
+            return
+        if mode == 'bands':
+            prior = torch.stack(collected).mean(dim=0)
+        else:
+            samples = torch.cat(collected, dim=0)
+            if mode == 'global':
+                prior = samples.mean(dim=0, keepdim=True).expand(
+                    self.aiel_num_queries, -1).clone()
+            elif mode == 'kmeans':
+                prior = self._kmeans_prototypes(samples, self.aiel_num_queries)
+            else:
+                raise ValueError(
+                    "Unknown AIEL_DATA_INIT_MODE '{}'".format(mode))
+        noise = 0.05 * prior.std() * torch.randn_like(prior)
+        self.aiel_queries.data.copy_(prior + noise)
         self.train(was_training)
+
+    @staticmethod
+    @torch.no_grad()
+    def _kmeans_prototypes(samples, k, iters=20, max_samples=32768):
+        """Plain K-means over patch features (used for position-free init)."""
+        if samples.shape[0] > max_samples:
+            idx = torch.randperm(samples.shape[0], device=samples.device)[:max_samples]
+            samples = samples[idx]
+        centers = samples[torch.randperm(samples.shape[0], device=samples.device)[:k]].clone()
+        for _ in range(iters):
+            dist = torch.cdist(samples, centers)
+            assign = dist.argmin(dim=1)
+            new_centers = centers.clone()
+            for j in range(k):
+                sel = assign == j
+                if bool(sel.any()):
+                    new_centers[j] = samples[sel].mean(dim=0)
+                else:
+                    new_centers[j] = samples[
+                        torch.randint(samples.shape[0], (1,),
+                                      device=samples.device)].squeeze(0)
+            if torch.allclose(new_centers, centers, atol=1e-5):
+                centers = new_centers
+                break
+            centers = new_centers
+        return centers
 
     def encode_text(self, label, mode='id'):
         """Text features for ``label`` under the ID-only or source-bias prompt."""
@@ -628,16 +758,85 @@ class build_transformer(nn.Module):
         self.text_features_src = feats_src.float()
         self.text_features_domain = feats_domain.float()
         self._text_features_ready = True
+        # Diagnostic for the Slot-SIBE blind spot: if the ID->source text shift
+        # is nearly the same for every identity, softmax(z^T t_src) and
+        # softmax(z^T t_id) differ only by a class-independent constant and the
+        # KL is ~0 even when z is strongly state-biased.
+        if bool(getattr(self, 'aiel_anchor_diag', True)):
+            with torch.no_grad():
+                t_id = self.text_features_id.float()
+                t_src = self.text_features_src.float()
+                delta = t_src - t_id
+                delta_mean = delta.mean(dim=0, keepdim=True)
+                delta_centered = delta - delta_mean
+                ratio = (delta_centered.norm() /
+                         delta.norm().clamp_min(1e-8))
+                cos = nn.functional.cosine_similarity(
+                    t_id, t_src, dim=-1).mean()
+                self.anchor_diag = {
+                    'variation_ratio': float(ratio),
+                    'cosine': float(cos),
+                    'centered_delta_norm': float(
+                        delta_centered.norm(dim=-1).mean()),
+                }
         if was_training:
             self.train()
 
     @torch.no_grad()
-    def _sibe_q(self, x):
-        """Per-sample state and domain evidence from the frozen encoder."""
+    def _frozen_teacher_proj(self, x):
+        """Frozen-teacher patch/text-space features for the current batch."""
         q_enc = getattr(self, 'sibe_q_encoder', None)
         if q_enc is None:
-            return None, None, None
+            return None
         _, _, q_proj = q_enc(x)
+        return q_proj.float()
+
+    @torch.no_grad()
+    def _frozen_patch_evidence(self, q_proj):
+        """Per-patch state sensitivity and dustbin reject logits.
+
+        Both come from the frozen teacher, so neither the slot state risk nor
+        the dustbin decision depends on the student branch it is meant to
+        regularise.
+        """
+        patch = nn.functional.normalize(q_proj[:, 1:].float(), dim=-1)
+        walk_t = getattr(self, 'sibe_rc_walk_text', None)
+        ride_t = getattr(self, 'sibe_rc_ride_text', None)
+        if walk_t is None:
+            walk_t = getattr(self, 'aiel_walk_probe', None)
+            ride_t = getattr(self, 'aiel_ride_probe', None)
+        p_state = None
+        if walk_t is not None and ride_t is not None:
+            walk_t = nn.functional.normalize(
+                walk_t.float().reshape(-1), dim=-1)
+            ride_t = nn.functional.normalize(
+                ride_t.float().reshape(-1), dim=-1)
+            if getattr(self, 'sibe_rc_native', 'walk') == 'walk':
+                native_t, other_t = walk_t, ride_t
+            else:
+                native_t, other_t = ride_t, walk_t
+            diff = ((patch * native_t).sum(-1) -
+                    (patch * other_t).sum(-1))
+            p_state = torch.sigmoid(
+                (diff - self.aiel_patch_state_center) /
+                self.aiel_patch_state_temp)
+        reject = None
+        reject_text = getattr(self, 'aiel_reject_text', None)
+        if reject_text is not None:
+            concepts = nn.functional.normalize(
+                reject_text.float(), dim=-1)
+            cos = torch.einsum('bnd,rd->bnr', patch, concepts).max(
+                dim=-1).values
+            reject = (cos - self.aiel_reject_center) / self.aiel_reject_temp
+        return p_state, reject
+
+    @torch.no_grad()
+    def _sibe_q(self, x=None, q_proj=None):
+        """Per-sample state and domain evidence from the frozen encoder."""
+        if q_proj is None:
+            q_proj = self._frozen_teacher_proj(x)
+        if q_proj is None:
+            return None, None, None
         patch = q_proj[:, 1:].float()
         h, w = self.image_encoder.h_resolution, self.image_encoder.w_resolution
         grid = patch.reshape(patch.shape[0], h, w, patch.shape[-1])
@@ -715,11 +914,27 @@ class build_transformer(nn.Module):
                 self.bottleneck_proj.train()
 
         # q is computed from the frozen encoder before the student forward, so
-        # it can also gate the optional local patch permutation.
+        # it can also gate the optional local patch permutation.  The same
+        # teacher forward also provides the per-patch state evidence and the
+        # dustbin reject logits (never the student's own slots).
         sibe_weights = None
         shuffle_mask = None
+        teacher_proj = None
+        patch_state = None
+        reject_logits = None
+        need_teacher = (
+            (self.use_aiel and self.aiel_ot and self.aiel_dustbin_mass > 0) or
+            (self.use_aiel and self.aiel_slot_sibe and
+             self.aiel_slot_q_source == 'teacher') or
+            (self.training and self.use_sibe_q))
+        if need_teacher and x is not None:
+            teacher_proj = self._frozen_teacher_proj(
+                x_weak if x_weak is not None else x)
+            if teacher_proj is not None:
+                patch_state, reject_logits = self._frozen_patch_evidence(
+                    teacher_proj)
         if self.training and self.use_sibe_q:
-            q_state, q_domain, q_regions = self._sibe_q(x_weak if x_weak is not None else x)
+            q_state, q_domain, q_regions = self._sibe_q(q_proj=teacher_proj)
             sibe_weights = (q_state, q_domain, q_regions)
             if self.use_patch_shuffle and self.training and q_state is not None:
                 shuffle_mask = (q_state > self.patch_shuffle_threshold).float()
@@ -750,9 +965,20 @@ class build_transformer(nn.Module):
         aiel_512 = None
         aiel_attn = None
         aiel_transport = None
+        aiel_slot_q = None
         if self.use_aiel:
-            aiel_768, aiel_512, aiel_attn, aiel_transport = self._aiel_regions(
-                image_features)
+            aiel_768, aiel_512, aiel_attn, aiel_transport, aiel_slot_q = \
+                self._aiel_regions(
+                    image_features, reject_logits=reject_logits,
+                    patch_state=patch_state)
+            if self.aiel_slot_residual:
+                slot_pool = nn.functional.normalize(
+                    aiel_512.float(), dim=-1).mean(dim=1)
+                delta = self.aiel_res_proj(slot_pool.to(
+                    self.aiel_res_proj.weight.dtype))
+                img_feature_proj = img_feature_proj + (
+                    self.aiel_res_scale.to(delta.dtype) * delta).to(
+                        img_feature_proj.dtype)
 
         feat = self.bottleneck(img_feature)
         feat_proj = self.bottleneck_proj(img_feature_proj)
@@ -796,22 +1022,38 @@ class build_transformer(nn.Module):
                 if self.use_sibe_factorized:
                     tf_dom_a = self.text_features_domain.to(aiel_512.dtype)
                     aiel_ldom = torch.einsum('bkd,cd->bkc', aiel_512, tf_dom_a)
+                # Std_c[z^T (t_src - t_id)]: if the state direction only adds a
+                # class-independent constant to the logits, this is ~0 and the
+                # slot KL is blind to state bias by construction.
+                state_dir_std = None
+                if self.use_sibe:
+                    delta_a = (self.text_features_src.float() -
+                               self.text_features_id.float())
+                    z_a = nn.functional.normalize(
+                        img_feature_proj.float(), dim=-1)
+                    state_dir_std = (z_a @ delta_a.t()).std(dim=1).mean()
                 aiel_q = None
                 if self.use_sibe_rc:
-                    if self.sibe_rc_native == 'walk':
-                        native_t, other_t = self.sibe_rc_walk_text, self.sibe_rc_ride_text
+                    if (self.aiel_slot_q_source == 'teacher' and
+                            aiel_slot_q is not None):
+                        # Independent teacher evidence, aggregated through the
+                        # OT plan: q_k = sum_i P_ki p_i / sum_i P_ki.
+                        aiel_q = aiel_slot_q
                     else:
-                        native_t, other_t = self.sibe_rc_ride_text, self.sibe_rc_walk_text
-                    native_t = nn.functional.normalize(
-                        native_t.float().reshape(-1), dim=-1)
-                    other_t = nn.functional.normalize(
-                        other_t.float().reshape(-1), dim=-1)
-                    slots = nn.functional.normalize(
-                        aiel_512.detach().float(), dim=-1)
-                    diff = ((slots * native_t).sum(-1) -
-                            (slots * other_t).sum(-1))
-                    aiel_q = torch.sigmoid(
-                        (diff - self.aiel_q_mu) / self.aiel_q_tau)
+                        if self.sibe_rc_native == 'walk':
+                            native_t, other_t = self.sibe_rc_walk_text, self.sibe_rc_ride_text
+                        else:
+                            native_t, other_t = self.sibe_rc_ride_text, self.sibe_rc_walk_text
+                        native_t = nn.functional.normalize(
+                            native_t.float().reshape(-1), dim=-1)
+                        other_t = nn.functional.normalize(
+                            other_t.float().reshape(-1), dim=-1)
+                        slots = nn.functional.normalize(
+                            aiel_512.detach().float(), dim=-1)
+                        diff = ((slots * native_t).sum(-1) -
+                                (slots * other_t).sum(-1))
+                        aiel_q = torch.sigmoid(
+                            (diff - self.aiel_q_mu) / self.aiel_q_tau)
                 aiel_out = (aiel_lid, aiel_lsrc, aiel_ldom, aiel_q,
                             self.aiel_query_reliability, aiel_attn)
                 slots_norm = nn.functional.normalize(
@@ -837,7 +1079,9 @@ class build_transformer(nn.Module):
                                            img_feature_proj.float(), dim=-1),
                                        aiel_transport,
                                        self.aiel_slot_reliability,
-                                       self.aiel_domain_sens)
+                                       self.aiel_domain_sens,
+                                       image_features,
+                                       state_dir_std)
                 if self.aiel_fusion_loss:
                     cls_score = [cls_score, cls_score_proj,
                                  self.classifier_aiel(aiel_fused)]

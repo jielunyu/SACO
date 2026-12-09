@@ -52,12 +52,37 @@ def do_train_stage2(cfg,
     # source-bias) text anchors once before the epoch loop.
     core_model = model.module if hasattr(model, 'module') else model
     core_model.cache_text_features()
+    anchor_diag = getattr(core_model, 'anchor_diag', None)
+    if anchor_diag:
+        # If variation_ratio is close to zero the ID->source text shift is a
+        # common direction across identities and the slot KL cannot see
+        # state bias even when the visual feature is strongly state-dependent.
+        logger.info(
+            "ANCHOR DIAG | variation_ratio={:.4f} | id_src_cosine={:.4f} | "
+            "centered_delta_norm={:.4f}".format(
+                anchor_diag['variation_ratio'], anchor_diag['cosine'],
+                anchor_diag['centered_delta_norm']))
     if cfg.MODEL.AIEL and getattr(cfg.MODEL, 'AIEL_DATA_INIT', False):
-        core_model.init_aiel_queries_from_loader(
-            train_loader_stage2, device,
-            int(getattr(cfg.MODEL, 'AIEL_DATA_INIT_BATCHES', 4)))
-        logger.info("AIEL queries initialised from {} training batches".format(
-            int(getattr(cfg.MODEL, 'AIEL_DATA_INIT_BATCHES', 4))))
+        # Skip the data-dependent init only when Stage 2 resumes from a
+        # checkpoint: that checkpoint already contains the trained queries.
+        # A fresh Stage 2 (run right after Stage 1) must still initialise
+        # them, which is why the default START_EPOCH=1 cannot be used here.
+        resume_weight = str(getattr(
+            cfg.SOLVER.STAGE2, 'RESUME_WEIGHT', '') or '')
+        force_init = bool(getattr(cfg.MODEL, 'AIEL_DATA_INIT_FORCE', False))
+        if resume_weight and not force_init:
+            logger.info(
+                "Skipping AIEL query data-init: Stage 2 resumes from {} "
+                "(set MODEL.AIEL_DATA_INIT_FORCE=True to override)"
+                .format(resume_weight))
+        else:
+            core_model.init_aiel_queries_from_loader(
+                train_loader_stage2, device,
+                int(getattr(cfg.MODEL, 'AIEL_DATA_INIT_BATCHES', 4)))
+            logger.info("AIEL queries initialised from {} training batches "
+                        "(mode={})".format(
+                            int(getattr(cfg.MODEL, 'AIEL_DATA_INIT_BATCHES', 4)),
+                            getattr(cfg.MODEL, 'AIEL_DATA_INIT_MODE', 'bands')))
     if cfg.MODEL.SCNI:
         logger.info(
             "SCNI ON | native={} | source text='{}' | lambda_scni={} | temp={}".format(
@@ -187,7 +212,8 @@ def do_train_stage2(cfg,
                             "L_sibes: {}, L_sibed: {}, L_reg: {}, "
                             "L_reg_r: {}/{}/{}, L_regid: {}, id_r: {}/{}/{}, "
                             "L_aiel: {}, L_adiv: {}, L_anull: {}, L_aalign: {}, L_aorth: {}, L_ascls: {}, L_arid: {}, q_std: {}, "
-                            "L_sst: {}, L_sdm: {}, ot_r/c/H: {:.4f}/{:.4f}/{:.3f}, "
+                            "L_sst: {}, L_sdm: {}, ot_r/c/k/H: {:.4f}/{:.4f}/{:.3f}/{:.3f}, "
+                            "ot_eff: {}, G_sst: {}, S_dir: {}, "
                             "q_k: {}/{}/{}/{}, "
                             "q: {}, q_r: {}/{}/{}, qd: {}, "
                             "L_kl: {}, Base Lr: {:.2e}"
@@ -208,7 +234,10 @@ def do_train_stage2(cfg,
                                     _fmt('aiel_slot_domain'),
                                     (parts.get('ot_row_err') or 0.0),
                                     (parts.get('ot_col_err') or 0.0),
+                                    (parts.get('ot_keep') or 0.0),
                                     (parts.get('ot_entropy') or 0.0),
+                                    _fmt('ot_eff'), _fmt6('aiel_grad_ratio'),
+                                    _fmt6('aiel_state_dir_std'),
                                     _fmt('aiel_q_k0'), _fmt('aiel_q_k1'),
                                     _fmt('aiel_q_k2'), _fmt('aiel_q_k3'),
                                     _fmt('sibe_q'),
